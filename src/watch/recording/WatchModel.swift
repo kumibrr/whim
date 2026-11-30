@@ -182,8 +182,10 @@ final class WatchModel {
     private func finishCapturePresentation() {
         let wasRecording = recording != nil
         recording = nil
+        elapsed = 0
         peakPowerDBFS = -160
         recordingTone = 0
+        warned = false
         if wasRecording { haptic(.stop) }
     }
     func isActing(on id: NoteID) -> Bool { noteActions[id] != nil }
@@ -261,9 +263,14 @@ final class WatchModel {
                 guard let self else { return }
                 switch event.type {
                 case .recordingStarted:
+                    let isNewSession = self.recording?.sessionID != event.recording?.sessionID
                     self.showsRecent = false
                     self.captureRevision += 1
                     self.recording = event.recording
+                    if isNewSession {
+                        self.elapsed = 0
+                        self.warned = false
+                    }
                     self.peakPowerDBFS = -160
                     self.recordingTone = 0
                 case .recordingStopped, .recordingDiscarded:
