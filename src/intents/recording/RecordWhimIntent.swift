@@ -1,7 +1,7 @@
 import AppIntents
 import WhimCore
 
-struct RecordWhimIntent: AudioRecordingIntent {
+struct RecordWhimIntent: AppIntent {
     static let title: LocalizedStringResource = "Record a Whim"
     static var description: IntentDescription {
         #if os(iOS)
@@ -17,23 +17,24 @@ struct RecordWhimIntent: AudioRecordingIntent {
         false
         #endif
     }
-    #if os(iOS)
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
+    #if os(watchOS)
+    @available(watchOS 26.0, *)
+    static var supportedModes: IntentModes { .foreground(.immediate) }
+
+    @MainActor func perform() async throws -> some IntentResult {
+        WatchRecordRequest.shared.submit()
+        return .result()
+    }
+    #else
     // Prefer background capture. Dynamic continuation still lets permission or
     // activity failures offer to open Whim for recovery.
     @available(iOS 26.0, *)
     static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
-    #endif
-    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
     @Dependency(default: WhimRuntime.shared) private var runtime: WhimRuntime
     init() {}
     init(runtime: WhimRuntime) { self.runtime = runtime }
-    private var captureSource: CaptureSource {
-        #if os(watchOS)
-        .appleWatch
-        #else
-        .iphone
-        #endif
-    }
     func perform() async throws -> some IntentResult {
         #if WHIM_WIDGET_EXTENSION
         try requireRecordingHostProcess()
@@ -42,13 +43,11 @@ struct RecordWhimIntent: AudioRecordingIntent {
         let result: CaptureEntryResult
         do {
             let client = try await runtime.service()
-            let entry = CaptureEntryService(client: client, source: captureSource)
-            #if os(iOS)
+            let entry = CaptureEntryService(client: client, source: .iphone)
             if try await client.activeRecording() != nil {
                 _ = try await entry.stop()
                 return .result()
             }
-            #endif
             result = try await entry.record()
         } catch {
             throw needsToContinueInForegroundError("Whim could not update the recording. Open Whim to check microphone access and Live Activity settings.")
@@ -59,16 +58,51 @@ struct RecordWhimIntent: AudioRecordingIntent {
         return .result()
         #endif
     }
+    #endif
 }
 
 #if os(iOS)
-/// Routes the Lock Screen control to the app's microphone owner instead of the widget extension.
-extension RecordWhimIntent: LiveActivityIntent {}
+/// Routes the recording shortcut to the app's microphone owner.
+extension RecordWhimIntent: AudioRecordingIntent, LiveActivityIntent {}
+
+struct OpenIPhoneRecorderIntent: OpenIntent {
+    static let title: LocalizedStringResource = "Record a Whim"
+    static var isDiscoverable: Bool { false }
+    static var openAppWhenRun: Bool { true }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
+
+    // watchOS omits paired-iPhone controls that require the iPhone app to open.
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .foreground(.immediate) }
+
+    @available(iOS 27.0, *)
+    static var allowedExecutionTargets: IntentExecutionTargets { .main }
+
+    @Parameter(title: "Screen", default: .recorder)
+    var target: Screen
+
+    enum Screen: String, AppEnum {
+        case recorder
+
+        static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Whim screen")
+        static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [.recorder: "Recorder"]
+    }
+
+    #if !WHIM_WIDGET_EXTENSION
+    private let record: RecordWhimIntent
+    init() { record = RecordWhimIntent() }
+    init(runtime: WhimRuntime) { record = RecordWhimIntent(runtime: runtime) }
+
+    func perform() async throws -> some IntentResult {
+        try await record.perform()
+    }
+    #endif
+}
 #endif
 
-#if !WHIM_WIDGET_EXTENSION
+#if os(iOS) && !WHIM_WIDGET_EXTENSION
 extension RecordWhimIntent: ForegroundContinuableIntent {}
-#else
+#elseif WHIM_WIDGET_EXTENSION
 private func requireRecordingHostProcess() throws {
     throw WhimServiceError.setupRequired("Open Whim to start recording.")
 }

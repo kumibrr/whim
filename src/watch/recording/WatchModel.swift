@@ -85,7 +85,7 @@ final class WatchModel {
 
     /// Scene reactivation restores state. It cannot distinguish wrist-down from an icon tap,
     /// so only first launch or an explicit Record command may begin a new capture.
-    func activate(captureURL: URL? = nil) async {
+    func activate(captureURL: URL? = nil, startOnLaunch: Bool = true) async {
         guard !activating else { return }
         activating = true
         observeIfNeeded()
@@ -96,7 +96,8 @@ final class WatchModel {
             self.captureReady = true
             if revision == self.captureRevision { self.recording = startup.recording }
             if self.recording != nil { self.showsRecent = false }
-            if captureURL == nil, !self.activated, self.recording == nil, self.permission == .granted, !self.captureBusy {
+            if startOnLaunch, captureURL == nil, !self.activated, self.recording == nil,
+               self.permission == .granted, !self.captureBusy {
                 self.captureBusy = true
                 defer { self.captureBusy = false }
                 self.lastCaptureCommand = .start

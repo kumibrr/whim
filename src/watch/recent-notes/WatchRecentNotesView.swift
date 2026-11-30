@@ -19,9 +19,7 @@ struct WatchRecentNotesView: View {
             }
 
             ForEach(model.notes, id: \.id) { note in
-                NavigationLink {
-                    WatchNoteDetailView(model: model, noteID: note.id)
-                } label: {
+                NavigationLink(value: note.id) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(note.title).lineLimit(1)
                         Text(note.requiresReview ? "Review required" : note.status.watchLabel)

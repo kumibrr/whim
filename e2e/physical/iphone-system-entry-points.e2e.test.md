@@ -12,11 +12,11 @@ Record the build commit, signing identity, iPhone model, iOS version, paired Wat
 4. In Settings → Action Button → Shortcut, select **Record a Whim** for Whim. Verify **Stop Whim Recording** is separately discoverable in Shortcuts.
 5. For the paired Watch, allow Live Activities/Smart Stack presentation and install Whim's complication on a supported face.
 
-## LS-1 — Start from the locked iPhone
+## LS-1 — Authenticate and start from the Lock Screen
 
-Lock the iPhone after its first unlock since restart. Cover Face ID to avoid accidental authentication. Activate the Whim Lock Screen control, speak a short phrase, wait ten seconds, and press **Stop** in the Live Activity. Unlock and play the resulting Note.
+Lock the iPhone after its first unlock since restart. Cover Face ID to avoid accidental authentication. Activate the Whim Lock Screen control, then authenticate. Speak a short phrase, return to the Lock Screen, and press **Stop** in the Live Activity. Unlock and play the resulting Note.
 
-Expected: capture begins while still locked; a Live Activity shows advancing elapsed time and Stop; no navigation into Whim is needed. One playable Note contains the phrase, and the activity disappears after Stop. Record any system authentication requirement as a limitation/failure, not as successful locked capture.
+Expected: Whim opens and capture begins after authentication. The Live Activity shows advancing elapsed time and Stop. One playable Note contains the phrase and the activity disappears after Stop.
 
 Evidence: external video showing lock state, activation, elapsed time, Stop, and playback; note the device/OS. Repeat with Whim already running, after ordinary process termination, and offline.
 
@@ -36,8 +36,9 @@ Island becomes compact; the system's expanded toast must not be counted as absen
 feedback if it already shows the recording. Speak immediately and play the saved
 Note to check initial speech preservation. Repeat each condition three times.
 
-Expected: capture needs no foreground navigation and feedback is prompt. Treat a
-repeated multi-second blank interval as a failure; record the timings and build
+Expected: the Control Center control opens Whim. The Action-button shortcut can
+record while the app is in the background. Treat a repeated multi-second blank
+interval after any required authentication as a failure and record the timings and build
 instead of inferring responsiveness from intent completion. Where development
 traces are available, distinguish OS dispatch, intent entry, activity request,
 first rendered content, and microphone onset. The iPhone 18 Pro simulator showed
@@ -93,7 +94,7 @@ Expected: Smart Stack Stop addresses the iPhone Recording Session. The complicat
 - `WhimSystemSurfaceTests` executes the production Record/Stop intents and control action with real WhimService, SQLite, and audio files; only platform boundaries are fixtures.
 - `scripts/verify-system-surfaces.py` checks built extension embedding, App Groups, Live Activity support, and extracted shortcut metadata.
 - `ComplicationLaunchUITests` supplies a DEBUG-only launch context to the installed Watch app and verifies capture and invalid-route behavior. watchOS 27 Simulator rejected both XCTest URL opening (no process ID) and `simctl openurl` (LSApplicationWorkspace error 115), even with the registered scheme. Warm URL reentry is covered through WatchModel; actual face taps require WS-1.
-- `shortcuts-and-live-activity.e2e.test.yaml` exercises installed Live Activity Stop where the simulator exposes the surface. `action-button-stop-and-send.e2e.test.yaml` invokes the production Record intent through a DEBUG fixture-only link and verifies capture, repeat-to-send, playback, and a fresh session. This link does not prove OS shortcut dispatch or locked execution. Lock Screen customization and a physical Action button remain cases LS-1/AB-1.
+- `shortcuts-and-live-activity.e2e.test.yaml` exercises installed Live Activity Stop where the simulator exposes the surface. `action-button-stop-and-send.e2e.test.yaml` invokes the production iPhone control and shortcut intents through DEBUG fixture-only links and verifies capture, stop-and-send, playback, and a fresh session. System authentication and a physical Action button remain cases LS-1/AB-1.
 - Activity lifecycle and reconciliation, permission/activity failure, attention projection, and DEBUG-only latency have deterministic companion tests. Hardware latency figures must be captured on the physical devices; fixture timings are not product performance claims.
 
 ## Quick capture onboarding guidance

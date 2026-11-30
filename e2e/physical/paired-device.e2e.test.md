@@ -35,8 +35,8 @@ Use [system entry procedures](iphone-system-entry-points.e2e.test.md), [Watch ca
 | Case | Build SHA | iPhone model/iOS | Watch model/watchOS | Preconditions | Exact actions | Expected result | Evidence path | Pass/fail | Tester | Date |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | App capture | — | — | — | Microphone granted | Launch each app, speak, Stop, play | One intelligible Note per device | — | Pending | — | — |
-| Locked control | — | — | — | Configure Lock Screen control | Lock phone; Record twice; Stop in Live Activity | One continuing session; one Note | — | Pending | — | — |
-| Action button | — | — | — | Supported phone; assigned shortcut | Lock phone; hold Action button; repeat Record; Stop | One session; no accidental toggle | — | Pending | — | — |
+| Lock Screen control | — | — | — | Configure Lock Screen control | Lock phone, tap Record, authenticate, then Stop in Live Activity | Whim opens after authentication, starts capture, and saves one Note | — | Pending | — | — |
+| Action button | — | — | — | Supported iPhone with “Record a Whim” assigned and a configured Workflow | Lock iPhone and hold the Action button to start recording. Hold it again during capture. | The second activation stops the Recording Session, ends the Live Activity, saves one Note, and begins Delivery. | — | Pending | — | — |
 | Shortcuts and Siri | — | — | — | Shortcuts installed | Invoke Record and Stop via Shortcuts, then Siri | Each route controls the same recorder | — | Pending | — | — |
 | Cold entry | — | — | — | App terminated | Invoke each configured system Record route | Recording starts or actionable permission guidance | — | Pending | — | — |
 | Missing microphone permission | — | — | — | Deny microphone | Invoke control, shortcut and Action button | Permission guidance; no orphan capture | — | Pending | — | — |

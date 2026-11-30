@@ -244,15 +244,19 @@ export async function checkRepository(root = process.cwd()) {
       const inPackage = presentationLists && Object.values(presentationLists).some(list => list.includes(relative));
       const expectedTarget = file.startsWith('src/iphone/') && file.endsWith('.swift') && !inPackage ? 'whim' : intendedXcodeTarget(file);
       if (!expectedTarget) continue;
+      const expectedTargets = [expectedTarget];
+      if (file === 'src/widgets/recording-control/RecordWhimControl.test.swift') {
+        expectedTargets.push('WhimWatchTests');
+      }
       const actualTargets = memberships.get(file) ?? [];
-      if (!actualTargets.includes(expectedTarget)) {
-        errors.push(`${file}: missing from ${expectedTarget}`);
+      for (const target of expectedTargets) {
+        if (!actualTargets.includes(target)) errors.push(`${file}: missing from ${target}`);
       }
       for (const actualTarget of actualTargets) {
-        if (actualTarget === expectedTarget) continue;
+        if (expectedTargets.includes(actualTarget)) continue;
         const message = file.endsWith('.test.swift') && !actualTarget.endsWith('Tests')
           ? `${file}: must not compile in ${actualTarget}`
-          : `${file}: expected only ${expectedTarget}, found ${actualTarget}`;
+          : `${file}: expected only ${expectedTargets.join(' and ')}, found ${actualTarget}`;
         errors.push(message);
       }
     }
