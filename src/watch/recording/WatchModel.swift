@@ -72,10 +72,23 @@ final class WatchModel {
     private var refreshError: String?
     private var commandRevision = UUID()
     private var refreshRevision = 0
+    @ObservationIgnored private var noteEventRevision = 0
+    private static let recentNoteCount = 24
+    private var hasCompleteNotes = false
+    @ObservationIgnored private var recentPageTask: Task<Void, Never>?
     private enum NoteAction { case retry, delete }
     private var noteActions: [NoteID: (token: UUID, action: NoteAction)] = [:]
     var error: String? { commandError ?? refreshError }
-    var showsRecent = false
+    var showsRecent = false {
+        didSet {
+            guard showsRecent != oldValue else { return }
+            recentPageTask?.cancel()
+            recentPageTask = nil
+            if showsRecent && (!hasCompleteNotes || refreshError != nil) {
+                recentPageTask = Task { [weak self] in await self?.refreshNotes() }
+            }
+        }
+    }
     private(set) var captureBusy = false
 
     init(client: any WhimClient, haptic: @escaping (WKHapticType) -> Void = { WKInterfaceDevice.current().play($0) }) {
@@ -169,7 +182,6 @@ final class WatchModel {
         await performCapture {
             _ = try await self.client.stopRecording()
             self.finishCapturePresentation()
-            Task { await self.refreshNotes() }
         }
     }
     func discard() async {
@@ -219,17 +231,42 @@ final class WatchModel {
     func stopPlayback() async { await client.stopPlayback(); playback = nil }
     func refreshPlayback() async { playback = await client.playbackSnapshot() }
     func refreshNotes() async {
+        guard !Task.isCancelled else { return }
         refreshRevision += 1
         let revision = refreshRevision
-        do {
-            let latest = try await client.listNotes(filter: .all)
-            guard revision == refreshRevision else { return }
-            notes = latest
-            refreshError = nil
-        } catch {
-            guard revision == refreshRevision else { return }
-            refreshError = "Recent Notes could not be refreshed. Try again."
+        while revision == refreshRevision, !Task.isCancelled {
+            let before = noteEventRevision
+            let includeOlderNotes = showsRecent
+            do {
+                let count = Self.recentNoteCount
+                let latest = if includeOlderNotes { try await client.listNotes(filter: .all) }
+                             else { try await client.recentNotes(limit: count + 1) }
+                guard revision == refreshRevision, !Task.isCancelled else { return }
+                // Keep any durable event that arrived while the snapshot was in flight.
+                guard before == noteEventRevision, includeOlderNotes == showsRecent else { continue }
+                hasCompleteNotes = includeOlderNotes || latest.count <= count
+                notes = hasCompleteNotes ? latest : Array(latest.prefix(count))
+                refreshError = nil
+            } catch {
+                guard revision == refreshRevision, !Task.isCancelled else { return }
+                refreshError = "Recent Notes could not be refreshed. Try again."
+            }
+            return
         }
+    }
+
+    private func updateRecentNote(_ note: NoteProjection) {
+        if let index = notes.firstIndex(where: { $0.id == note.id }) {
+            guard notes[index] != note else { return }
+            notes[index] = note
+        } else {
+            let index = notes.firstIndex {
+                if note.createdAt != $0.createdAt { return note.createdAt > $0.createdAt }
+                return note.id.rawValue.uuidString < $0.id.rawValue.uuidString
+            } ?? notes.endIndex
+            notes.insert(note, at: index)
+        }
+        noteEventRevision += 1
     }
     private func performCapture(_ operation: () async throws -> Void) async {
         guard !captureBusy else { return }
@@ -284,10 +321,21 @@ final class WatchModel {
                         if abs(bounded - self.recordingTone) >= 0.015 { self.recordingTone = bounded }
                     }
                 case .recordingMaximumDurationWarning: self.warned = true; self.haptic(.notification)
-                case .noteChanged, .noteDeleted: Task { await self.refreshNotes() }
+                case .noteChanged:
+                    if let note = event.note { self.updateRecentNote(note) }
+                    if event.note == nil || self.refreshError != nil { Task { await self.refreshNotes() } }
+                case .noteDeleted:
+                    let id = event.noteID.flatMap(UUID.init(uuidString:))
+                    if let id {
+                        self.noteEventRevision += 1
+                        self.notes.removeAll { $0.id.rawValue == id }
+                    }
+                    if id == nil || self.refreshError != nil { Task { await self.refreshNotes() } }
                 case .notesReset:
                     self.captureRevision += 1
+                    self.noteEventRevision += 1
                     self.recording = nil; self.notes = []
+                    self.hasCompleteNotes = false
                     Task { await self.refreshNotes(); await self.refreshSettings() }
                 case .settingsChanged:
                     Task { await self.refreshSettings() }

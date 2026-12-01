@@ -7,6 +7,38 @@ import WhimCore
 
 @MainActor
 final class WatchModelIntegrationTests: XCTestCase {
+    func testCaptureKeepsBoundedHistoryUntilPreviousNotesOpens() async throws {
+        let fixture = try WatchFixture()
+        defer { fixture.remove() }
+        let store = try SQLiteWhimStore.open(at: fixture.root.appendingPathComponent("whim.sqlite"))
+        var savedIDs: [NoteID] = []
+        for offset in 0..<40 {
+            let id = NoteID()
+            _ = try await store.saveFinalized(.init(id: id, recordingSessionID: RecordingSessionID(),
+                title: "Note \(offset)", titleSource: .timestamp, createdAt: Date(timeIntervalSince1970: Double(100 + offset)),
+                duration: 1, source: .appleWatch, captureOutcome: .completed, requiresReview: false,
+                audioURL: fixture.root.appendingPathComponent("\(id.rawValue).m4a")))
+            savedIDs.append(id)
+        }
+        let newestFirst = Array(savedIDs.reversed())
+        let model = WatchModel(client: fixture.client, haptic: { _ in })
+        await model.activate()
+
+        XCTAssertNotNil(model.recording)
+        XCTAssertFalse(model.showsRecent)
+        XCTAssertEqual(model.notes.map(\.id), Array(newestFirst.prefix(24)))
+
+        await model.discard()
+        model.showsRecent = true
+        await waitForModel("Opening Previous Notes loads the older Notes") {
+            model.notes.map(\.id) == newestFirst
+        }
+
+        model.showsRecent = false
+        await model.activate(startOnLaunch: false)
+        XCTAssertEqual(model.notes.map(\.id), Array(newestFirst.prefix(24)))
+    }
+
     func testSilenceAutoStopReturnsToIdleWithOneStopHapticPerSession() async throws {
         let fixture = try WatchFixture()
         defer { fixture.remove() }
@@ -281,8 +313,7 @@ final class WatchModelIntegrationTests: XCTestCase {
         }
     }
 
-    // Break: event-refresh assertions race delivery completion on slower runners.
-    func testEventRefreshFailureIsVisibleAndLaterEventClearsIt() async throws {
+    func testDeliveryEventUpdatesRecentNoteWhileFullHistoryReadFails() async throws {
         let fixture = try WatchFixture(connected: true)
         defer { fixture.remove() }
         _ = try await fixture.client.updateWebhook(.init(endpoint: "https://example.com/receive"))
@@ -291,22 +322,23 @@ final class WatchModelIntegrationTests: XCTestCase {
         await model.activate()
         await model.stop()
         try await fixture.transport.waitForRequests(1)
-        // Schema injection shares the live store's busy handling while event
-        // refreshes and delivery still access the same database.
+        await waitForModel("The pending Note is visible before its Receipt") {
+            model.notes.first?.status == .sending
+        }
+        let noteID = try XCTUnwrap(model.notes.first?.id)
         var databaseConfiguration = Configuration()
         databaseConfiguration.busyMode = .timeout(5)
         let database = try DatabaseQueue(path: fixture.root.appendingPathComponent("whim.sqlite").path,
             configuration: databaseConfiguration)
         defer { try? database.close() }
-        // Fixture-only schema fault breaks the timeline query while Note-by-ID delivery
-        // writes still succeed, so the real delivery event exercises the failing refresh.
+        // Only full timeline reads use the sort column. Delivery can still persist and read this Note.
         try await database.write { try $0.execute(sql: "ALTER TABLE notes RENAME COLUMN created_at TO unavailable_created_at") }
-        // A response beyond the old polling window must still exercise both states.
-        await fixture.transport.delayNextResponse(by: .milliseconds(1500))
         await fixture.transport.resume()
-        await waitForModel("The delivery event exposes the refresh error") {
-            model.error != nil
+        await waitForModel("The Receipt updates the saved Note without a history read") {
+            model.notes.count == 1 && model.notes.first?.id == noteID && model.notes.first?.status == .sent
         }
+        XCTAssertNil(model.error)
+        await model.refreshNotes()
         XCTAssertEqual(model.error, "Recent Notes could not be refreshed. Try again.")
         try await database.write { try $0.execute(sql: "ALTER TABLE notes RENAME COLUMN unavailable_created_at TO created_at") }
         _ = try await fixture.client.startRecording(source: .appleWatch)
@@ -315,7 +347,6 @@ final class WatchModelIntegrationTests: XCTestCase {
             model.notes.count == 2 && model.error == nil
         }
         XCTAssertNil(model.error)
-        XCTAssertEqual(model.notes.count, 2)
     }
 
     private func waitForModel(_ description: String, condition: @escaping @MainActor () -> Bool) async {
@@ -429,18 +460,12 @@ private actor WatchTransport: HTTPTransport {
     private var responses: [Int] = []
     private var suspended = false
     private var requests = 0
-    private var responseDelay: Duration?
     func send(_ request: WebhookRequest) async throws -> HTTPResponse {
         requests += 1
         while suspended { try await Task.sleep(for: .milliseconds(5)) }
-        if let delay = responseDelay {
-            responseDelay = nil
-            try await Task.sleep(for: delay)
-        }
         return .init(statusCode: responses.isEmpty ? 204 : responses.removeFirst())
     }
     func setResponses(_ responses: [Int]) { self.responses = responses }
-    func delayNextResponse(by delay: Duration) { responseDelay = delay }
     func suspend() { suspended = true }
     func resume() { suspended = false }
     func waitForRequests(_ count: Int) async throws {
