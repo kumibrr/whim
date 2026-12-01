@@ -36,6 +36,29 @@ Record action to start another Recording Session. Explicit complication/intent/U
 capture entry points belong to Task 10; do not count warm icon re-entry as automatic
 capture in this acceptance run.
 
+## Record a Whim from the Ultra Action button
+
+1. On a signed build installed on an Apple Watch Ultra, grant Whim microphone
+   access and configure a test webhook and silence auto-stop. Create a shortcut
+   with the native **Record a Whim** action, enable Show on Apple Watch, and assign
+   it to the Action button.
+2. Quit Whim and press the Action button from the watch face. Expect Whim to show
+   one active Recording Session without an error. Speak, then stay quiet for the
+   configured interval. Verify one playable Note and one webhook Delivery.
+3. Repeat with Whim already open on a Note, then run the shortcut again
+   while recording. Expect the recorder to stay visible and the elapsed timer to
+   continue. Verify one additional Note and Delivery after silence.
+4. Deny microphone access and run the shortcut again. Verify that Whim shows
+   microphone guidance and leaves the recorder idle.
+5. On watchOS 26 and later, restore microphone access and assign Whim's
+   **Record a Whim** control under Action Button → Action → Control. Verify
+   the Watch tile displays the compact Whim logo above **Record a Whim** and
+   Whim is absent from **From your iPhone** with its companion app installed. If
+   the previous assignment used the mirrored iPhone control, select the Watch
+   control again. Disconnect the iPhone and repeat steps 2 and 3 with this
+   assignment. Expect capture to work on the Watch and the saved Note to follow
+   the usual Delivery rules.
+
 ## Immediate discard
 
 During capture, verify Discard is red with a minimum 100 × 44 point target. Tap beside the text within the button: capture ends immediately without confirmation, and recent Notes contains no new Note. Repeat with VoiceOver.

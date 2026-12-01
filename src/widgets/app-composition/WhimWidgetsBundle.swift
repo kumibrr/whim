@@ -8,6 +8,9 @@ import WidgetKit
         RecordWhimControl()
         #else
         WhimComplication()
+        if #available(watchOS 26.0, *) {
+            RecordWhimControl()
+        }
         #endif
     }
 }

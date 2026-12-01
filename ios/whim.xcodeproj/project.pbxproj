@@ -19,10 +19,8 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
-		A20261112000000000000004 /* WidgetAssets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5E1A0C2B7D3F4A6B8C9D0E11 /* WidgetAssets.xcassets */; };
-		A20261112000000000000001 /* WhimComplication.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20261112000000000000003 /* WhimComplication.test.swift */; };
-		A20261112000000000000002 /* WhimComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E2CC9DEE4028B726179F8C3 /* WhimComplication.swift */; };
 		02AD38C3AEAA02A053E9693E /* WhimComplication.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 8D0F24C361BA28F073832C7D /* WhimComplication.appex */; };
+		0374A076ECB4E3AF12D6EB7C /* OpenWatchRecorderIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9FE518BE6A923C8A5BC6198 /* OpenWatchRecorderIntent.swift */; };
 		04B87BAFEC13211E27CAA6EC /* StopWhimRecordingIntent.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E22C537A7645A856E8D8514 /* StopWhimRecordingIntent.test.swift */; };
 		07B56A6A64EC1E7D872EAE9E /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7F011AC3443B58190BBE7148 /* PrivacyInfo.xcprivacy */; };
 		08E4044D89F9FBE6AE79CDCD /* RecordWhimControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D0FE36A5FCB961521494ED /* RecordWhimControl.swift */; };
@@ -34,7 +32,9 @@
 		13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB51A68108700A75B9A /* Images.xcassets */; };
 		159147AC02C2EAC4144D932E /* RecordWhimControl.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0268557010B2F2F63F56A531 /* RecordWhimControl.test.swift */; };
 		15D8C5F63070F0E1C93C9D4C /* action-button-preview.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = 38A5E79713356B53419A876B /* action-button-preview.mp4 */; };
+		1988C3DF988D895381AFF2C1 /* WhimShortcutsProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFE2FD013BB48CCD72E0893F /* WhimShortcutsProvider.swift */; };
 		1C3404E2749FFA8050286E1C /* WhimLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30353EC5DC957D43BDAC7F96 /* WhimLiveActivity.swift */; };
+		1D2226E3F62F93E6FCFC90F8 /* RecordWhimControlLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5CCDEDE78B8D9D7CB60CEB5 /* RecordWhimControlLabel.swift */; };
 		1E88AE0AB710B7916355ACA0 /* WhimCore in Frameworks */ = {isa = PBXBuildFile; productRef = 7D6ECB88619BE4362A0E9A7D /* WhimCore */; };
 		252DC37214FDDD92DD62D47A /* AppUpdateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0FC6C4EC70D40DD9674A28F /* AppUpdateView.swift */; };
 		2574706D69D106062F52CD74 /* WebhookConfigurationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76C7E3809D0F888040984D00 /* WebhookConfigurationView.swift */; };
@@ -60,13 +60,17 @@
 		5FE79E1CF503206737E61500 /* WebhookStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEC421C66148951ED2AA1210 /* WebhookStatusView.swift */; };
 		667790A9B411F5FDCE641828 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B29F0A6D2FC9CA179CAE36B5 /* Foundation.framework */; };
 		66893980D6270131C971A8A1 /* 03-OnboardingMicrophone.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F9121141A7837DEEBC0A007 /* 03-OnboardingMicrophone.swift */; };
+		67CB18EFD81EBF15846B40FC /* WhimComplication.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20261112000000000000003 /* WhimComplication.test.swift */; };
 		68346E1FA2FB63C777980259 /* ConfirmationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45C688B501F4CB5B9425A8C1 /* ConfirmationView.swift */; };
+		6B9C95C0A3A93EBC7483008E /* RecordWhimIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EE99947A2FB900A88F1C94C /* RecordWhimIntent.swift */; };
 		7287EE1D8717934E2C1644B3 /* WhimIPhone in Frameworks */ = {isa = PBXBuildFile; productRef = 6FBE938CC68C61BFEEB4612F /* WhimIPhone */; };
 		7A2BD7F0D143D8B0C800AAF9 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B29F0A6D2FC9CA179CAE36B5 /* Foundation.framework */; };
 		7B0E9E1DC4E5E3B5AC5ABFFF /* PreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A1CDDBAF66816C5DAAFC820 /* PreferencesView.swift */; };
 		7C2CB3AD0710341B81E8888A /* WatchSynchronization.e2e.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1FA5749C9ACB17F7018CAEA /* WatchSynchronization.e2e.test.swift */; };
 		8286691B3AC18FD77F9168FD /* ComplicationLaunch.e2e.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13223D7E7DF7C8AB293FF6B0 /* ComplicationLaunch.e2e.test.swift */; };
+		844B4D8EEE42A617C201780D /* OpenWatchRecorderIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = D40BEF95BFF0A88A64AA3B6F /* OpenWatchRecorderIntent.swift */; };
 		84DA189010A3395DD821C492 /* 04-QuickCaptureSetupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72A5BCA5B12DF6686993C13D /* 04-QuickCaptureSetupView.swift */; };
+		851653A3BB3BF12E8FCC333D /* OpenWatchRecorderIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9FE518BE6A923C8A5BC6198 /* OpenWatchRecorderIntent.swift */; };
 		882932C7A98CC539F2A0745B /* WhimIPhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8FF888F0042FF03E1356ED8 /* WhimIPhoneApp.swift */; };
 		8DCAF171AA58F288A1813403 /* WhimWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A9899D0BE753D357DD7EEF2 /* WhimWatchApp.swift */; };
 		8EA77212FF52FDC41FA3E520 /* Performance.e2e.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EB4BDE4A465A22DBE2EC25D /* Performance.e2e.test.swift */; };
@@ -75,17 +79,22 @@
 		9451907DFDCA495CA3A42DF0 /* 02-OnboardingWorkflow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49612A5E879F19BD1F6286FB /* 02-OnboardingWorkflow.swift */; };
 		95C4B3C9893B94F3E89A60E3 /* WatchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B9DDE60C0FA48914C6712F4 /* WatchModel.swift */; };
 		980D2D09D4B4EA3B4BF08A8A /* WhimWidgetsBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6669F944A11B49959359F223 /* WhimWidgetsBundle.swift */; };
-		98EA31E378DB77E96CFAE6AF /* StopWhimRecordingIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B6214B539CD77A21963D963 /* StopWhimRecordingIntent.swift */; };
 		9B1209CBE9A4D9B2C94E03B2 /* TechnicalDetailsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A58804D3D10129D392AE6E0 /* TechnicalDetailsView.swift */; };
 		9E8FAB20EDF6301F36162394 /* IPhoneModel.test-support.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88480C7287291FB16A7CD0BF /* IPhoneModel.test-support.swift */; };
 		9F308020B90AD2C552B23AC7 /* RecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDEF9C85F66FB3DF846C8E3 /* RecorderView.swift */; };
 		A20261027000000000000001 /* WhimLiveActivity.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20261027000000000000002 /* WhimLiveActivity.test.swift */; };
+		A20261112000000000000002 /* WhimComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E2CC9DEE4028B726179F8C3 /* WhimComplication.swift */; };
+		A20261112000000000000004 /* WidgetAssets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5E1A0C2B7D3F4A6B8C9D0E11 /* WidgetAssets.xcassets */; };
+		A20261129000000000000001 /* RecordWhimControlLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20261129000000000000005 /* RecordWhimControlLabel.swift */; };
+		A20261129000000000000003 /* RecordWhimControlLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20261129000000000000005 /* RecordWhimControlLabel.swift */; };
 		A623DF4AFCE23A167DC3CBE9 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7F011AC3443B58190BBE7148 /* PrivacyInfo.xcprivacy */; };
+		A666EE93925ADF8FA3725887 /* OpenWatchRecorderIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9FE518BE6A923C8A5BC6198 /* OpenWatchRecorderIntent.swift */; };
 		A7AF39ADD9FD06BDF0574FFE /* TimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8E0ADE9AD583BCE52324DF /* TimelineView.swift */; };
+		A7F115C5729965405C7E874F /* RecordWhimControl.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0268557010B2F2F63F56A531 /* RecordWhimControl.test.swift */; };
 		A8303225D65D9CD96511EE56 /* WhimCore in Frameworks */ = {isa = PBXBuildFile; productRef = 35FA8F2FBFCE14E8671DF081 /* WhimCore */; };
-		B06930122F428A53884E9A19 /* RecordWhimIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EE99947A2FB900A88F1C94C /* RecordWhimIntent.swift */; };
 		B48830F17DC939CB8C0C3CFA /* 01-OnboardingWelcome.swift in Sources */ = {isa = PBXBuildFile; fileRef = B58DB8ECFE45A1D3D02E1BFF /* 01-OnboardingWelcome.swift */; };
 		B8E02C03F6D957E0CBF9F085 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7F011AC3443B58190BBE7148 /* PrivacyInfo.xcprivacy */; };
+		BBA76CC9D10672E59CD6C00A /* WidgetAssets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5E1A0C2B7D3F4A6B8C9D0E11 /* WidgetAssets.xcassets */; };
 		BD2C55741E6E7233E8612FF8 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0C8B5D89E20835047FFBE77 /* Foundation.framework */; };
 		C0618CF5CDFFAFF05A861BA7 /* RecordWhimControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CA472B526C542ABA4BE87A0 /* RecordWhimControl.swift */; };
 		C2A3858E4B423C484DA4BA43 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0C8B5D89E20835047FFBE77 /* Foundation.framework */; };
@@ -94,10 +103,11 @@
 		C8D14ACEB565F5B1E9C281AD /* WatchRecording.e2e.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82B454A5FE3E0B5DEFB31BC7 /* WatchRecording.e2e.test.swift */; };
 		CF4AC6E7A658604062F79134 /* WhimCore in Frameworks */ = {isa = PBXBuildFile; productRef = CA052F5875B9FF308A301124 /* WhimCore */; };
 		D10D7563F84915E9F2ED25D5 /* OnboardingStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = FABC672E46CC3A802D3B6CB7 /* OnboardingStyle.swift */; };
-		D1D8511D44470ADA14B019B2 /* WhimShortcutsProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFE2FD013BB48CCD72E0893F /* WhimShortcutsProvider.swift */; };
 		D3C39AABC75E309CC9E38582 /* NoteDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF8D05853159E384FB0DF192 /* NoteDetailView.swift */; };
 		DBF36DDAE741E852544363C4 /* BenchmarkMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 502A1C4847D6709748B972B4 /* BenchmarkMetrics.swift */; };
+		E1396D6C78DEDF45311A6694 /* RecordWhimControlLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5CCDEDE78B8D9D7CB60CEB5 /* RecordWhimControlLabel.swift */; };
 		E3E3240E8E7EBAAA02409C6A /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD88C1F69C08C67C67A5066D /* OnboardingView.swift */; };
+		E589129BA5498FD8D83B0AEA /* StopWhimRecordingIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B6214B539CD77A21963D963 /* StopWhimRecordingIntent.swift */; };
 		E58D1D7CB60AB524C4CB6184 /* WatchRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A0B619E3D9E321A72011895 /* WatchRecorderView.swift */; };
 		E62EECE2D989C69ECFAEA70E /* IPhoneTheme.integration.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23EF097CE0133C19A384FF00 /* IPhoneTheme.integration.test.swift */; };
 		EB607469FB31F0E35D5FC913 /* WhimLiveActivity.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = C0E2A224A0C99A397BE20B9F /* WhimLiveActivity.appex */; };
@@ -105,6 +115,7 @@
 		EFC457CCB3E15C9C4884CCF7 /* RecordWhimIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EE99947A2FB900A88F1C94C /* RecordWhimIntent.swift */; };
 		F1534C3D208CD4654248A43A /* RecordWhimIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4FCAC4B9B41182A25BFF035 /* RecordWhimIntent.swift */; };
 		F60B53E4DEDAF6369B054FA0 /* WatchModel.integration.test.swift in Sources */ = {isa = PBXBuildFile; fileRef = D09DBA4E14CC7C8D84866439 /* WatchModel.integration.test.swift */; };
+		F62610CDDED5F98BB448EA1D /* RecordWhimControl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D0FE36A5FCB961521494ED /* RecordWhimControl.swift */; };
 		F92A66D477E481F9A7971475 /* WhimLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 743EC904890B7C139F9BA16D /* WhimLiveActivity.swift */; };
 		F9859CE4397E6B21E09C0382 /* StopWhimRecordingIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B6214B539CD77A21963D963 /* StopWhimRecordingIntent.swift */; };
 		FA6DC53F3B9EC6C2996C8B08 /* IPhoneTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5F7837CBE3B90D65AFA04F5 /* IPhoneTheme.swift */; };
@@ -202,7 +213,6 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		A20261112000000000000003 /* WhimComplication.test.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../src/widgets/recording-complication/WhimComplication.test.swift"; sourceTree = "<group>"; };
 		0268557010B2F2F63F56A531 /* RecordWhimControl.test.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RecordWhimControl.test.swift; path = "../src/widgets/recording-control/RecordWhimControl.test.swift"; sourceTree = "<group>"; };
 		0CA472B526C542ABA4BE87A0 /* RecordWhimControl.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RecordWhimControl.swift; path = "../src/widgets/recording-control/RecordWhimControl.swift"; sourceTree = "<group>"; };
 		13223D7E7DF7C8AB293FF6B0 /* ComplicationLaunch.e2e.test.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ComplicationLaunch.e2e.test.swift; path = ../e2e/watch/ComplicationLaunch.e2e.test.swift; sourceTree = "<group>"; };
@@ -254,6 +264,8 @@
 		937FF0FBB2E36229CE84E33C /* NoteRowView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NoteRowView.swift; path = ../src/iphone/timeline/NoteRowView.swift; sourceTree = "<group>"; };
 		A1FA5749C9ACB17F7018CAEA /* WatchSynchronization.e2e.test.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WatchSynchronization.e2e.test.swift; path = "../e2e/cross-device/WatchSynchronization.e2e.test.swift"; sourceTree = "<group>"; };
 		A20261027000000000000002 /* WhimLiveActivity.test.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WhimLiveActivity.test.swift; path = "../src/widgets/recording-activity/WhimLiveActivity.test.swift"; sourceTree = "<group>"; };
+		A20261112000000000000003 /* WhimComplication.test.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../src/widgets/recording-complication/WhimComplication.test.swift"; sourceTree = "<group>"; };
+		A20261129000000000000005 /* RecordWhimControlLabel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../src/widgets/recording-control/RecordWhimControlLabel.swift"; sourceTree = "<group>"; };
 		A8FF888F0042FF03E1356ED8 /* WhimIPhoneApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WhimIPhoneApp.swift; path = "../src/iphone/app-composition/WhimIPhoneApp.swift"; sourceTree = "<group>"; };
 		AA286B85B6C04FC6940260E9 /* SplashScreen.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; name = SplashScreen.storyboard; path = whim/SplashScreen.storyboard; sourceTree = "<group>"; };
 		AC8E0ADE9AD583BCE52324DF /* TimelineView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = TimelineView.swift; path = ../src/iphone/timeline/TimelineView.swift; sourceTree = "<group>"; };
@@ -262,12 +274,15 @@
 		B29F0A6D2FC9CA179CAE36B5 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		B4FCAC4B9B41182A25BFF035 /* RecordWhimIntent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RecordWhimIntent.swift; path = ../src/intents/recording/RecordWhimIntent.swift; sourceTree = "<group>"; };
 		B58DB8ECFE45A1D3D02E1BFF /* 01-OnboardingWelcome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "01-OnboardingWelcome.swift"; path = "../src/iphone/onboarding/pages/01-OnboardingWelcome.swift"; sourceTree = "<group>"; };
+		B9FE518BE6A923C8A5BC6198 /* OpenWatchRecorderIntent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = OpenWatchRecorderIntent.swift; path = ../src/intents/recording/OpenWatchRecorderIntent.swift; sourceTree = "<group>"; };
 		BF2283295B7161A6CB62B2D4 /* 01-AppUpdateWatchRecording.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "01-AppUpdateWatchRecording.swift"; path = "../src/iphone/onboarding/updates/01-AppUpdateWatchRecording.swift"; sourceTree = "<group>"; };
 		C0E2A224A0C99A397BE20B9F /* WhimLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WhimLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		C5F7837CBE3B90D65AFA04F5 /* IPhoneTheme.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = IPhoneTheme.swift; path = ../src/iphone/appearance/IPhoneTheme.swift; sourceTree = "<group>"; };
 		CD88C1F69C08C67C67A5066D /* OnboardingView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = OnboardingView.swift; path = ../src/iphone/onboarding/OnboardingView.swift; sourceTree = "<group>"; };
 		D09DBA4E14CC7C8D84866439 /* WatchModel.integration.test.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WatchModel.integration.test.swift; path = ../src/watch/recording/WatchModel.integration.test.swift; sourceTree = "<group>"; };
 		D0C8B5D89E20835047FFBE77 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/WatchOS.platform/Developer/SDKs/WatchOS11.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		D40BEF95BFF0A88A64AA3B6F /* OpenWatchRecorderIntent.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = OpenWatchRecorderIntent.swift; path = ../src/intents/recording/OpenWatchRecorderIntent.swift; sourceTree = "<group>"; };
+		D5CCDEDE78B8D9D7CB60CEB5 /* RecordWhimControlLabel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RecordWhimControlLabel.swift; path = "../src/widgets/recording-control/RecordWhimControlLabel.swift"; sourceTree = "<group>"; };
 		D6B90A12D30B7BE2D6B31945 /* WhimBridgeIntegrationTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WhimBridgeIntegrationTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DEDEF9C85F66FB3DF846C8E3 /* RecorderView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RecorderView.swift; path = ../src/iphone/recording/RecorderView.swift; sourceTree = "<group>"; };
 		DF8D05853159E384FB0DF192 /* NoteDetailView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NoteDetailView.swift; path = "../src/iphone/note-detail/NoteDetailView.swift"; sourceTree = "<group>"; };
@@ -409,6 +424,8 @@
 				A20261027000000000000002 /* WhimLiveActivity.test.swift */,
 				88480C7287291FB16A7CD0BF /* IPhoneModel.test-support.swift */,
 				23EF097CE0133C19A384FF00 /* IPhoneTheme.integration.test.swift */,
+				D40BEF95BFF0A88A64AA3B6F /* OpenWatchRecorderIntent.swift */,
+				D5CCDEDE78B8D9D7CB60CEB5 /* RecordWhimControlLabel.swift */,
 			);
 			name = WhimSystemSurfaceTests;
 			sourceTree = "<group>";
@@ -419,6 +436,7 @@
 				6EE99947A2FB900A88F1C94C /* RecordWhimIntent.swift */,
 				7B6214B539CD77A21963D963 /* StopWhimRecordingIntent.swift */,
 				DFE2FD013BB48CCD72E0893F /* WhimShortcutsProvider.swift */,
+				B9FE518BE6A923C8A5BC6198 /* OpenWatchRecorderIntent.swift */,
 			);
 			name = WhimIntents;
 			sourceTree = "<group>";
@@ -536,6 +554,7 @@
 				7E2CC9DEE4028B726179F8C3 /* WhimComplication.swift */,
 				A20261112000000000000003 /* WhimComplication.test.swift */,
 				77D0FE36A5FCB961521494ED /* RecordWhimControl.swift */,
+				A20261129000000000000005 /* RecordWhimControlLabel.swift */,
 				5E1A0C2B7D3F4A6B8C9D0E11 /* WidgetAssets.xcassets */,
 			);
 			name = WhimWidgets;
@@ -820,6 +839,7 @@
 			files = (
 				392128B60BAC7DB5DF56E75C /* PrivacyInfo.xcprivacy in Resources */,
 				585A2FAF306064EE009CB6FA /* Whim.icon in Resources */,
+				BBA76CC9D10672E59CD6C00A /* WidgetAssets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -873,9 +893,10 @@
 				E3E3240E8E7EBAAA02409C6A /* OnboardingView.swift in Sources */,
 				29AC5A208F51827802FC8095 /* 01-AppUpdateWatchRecording.swift in Sources */,
 				252DC37214FDDD92DD62D47A /* AppUpdateView.swift in Sources */,
-				98EA31E378DB77E96CFAE6AF /* StopWhimRecordingIntent.swift in Sources */,
-				B06930122F428A53884E9A19 /* RecordWhimIntent.swift in Sources */,
-				D1D8511D44470ADA14B019B2 /* WhimShortcutsProvider.swift in Sources */,
+				851653A3BB3BF12E8FCC333D /* OpenWatchRecorderIntent.swift in Sources */,
+				1988C3DF988D895381AFF2C1 /* WhimShortcutsProvider.swift in Sources */,
+				6B9C95C0A3A93EBC7483008E /* RecordWhimIntent.swift in Sources */,
+				E589129BA5498FD8D83B0AEA /* StopWhimRecordingIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -887,6 +908,7 @@
 				F92A66D477E481F9A7971475 /* WhimLiveActivity.swift in Sources */,
 				F9859CE4397E6B21E09C0382 /* StopWhimRecordingIntent.swift in Sources */,
 				08E4044D89F9FBE6AE79CDCD /* RecordWhimControl.swift in Sources */,
+				A20261129000000000000001 /* RecordWhimControlLabel.swift in Sources */,
 				EFC457CCB3E15C9C4884CCF7 /* RecordWhimIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -906,6 +928,8 @@
 				A20261027000000000000001 /* WhimLiveActivity.test.swift in Sources */,
 				9E8FAB20EDF6301F36162394 /* IPhoneModel.test-support.swift in Sources */,
 				E62EECE2D989C69ECFAEA70E /* IPhoneTheme.integration.test.swift in Sources */,
+				844B4D8EEE42A617C201780D /* OpenWatchRecorderIntent.swift in Sources */,
+				1D2226E3F62F93E6FCFC90F8 /* RecordWhimControlLabel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -936,6 +960,9 @@
 			files = (
 				30A541EC6B581F80EE4FB83B /* WhimWidgetsBundle.swift in Sources */,
 				5BE06343183F416F50D556F9 /* WhimComplication.swift in Sources */,
+				0374A076ECB4E3AF12D6EB7C /* OpenWatchRecorderIntent.swift in Sources */,
+				F62610CDDED5F98BB448EA1D /* RecordWhimControl.swift in Sources */,
+				A20261129000000000000003 /* RecordWhimControlLabel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -953,6 +980,7 @@
 				0BCE8B700D01D69C686008D2 /* RecordWhimIntent.swift in Sources */,
 				2E25C03410150702303161C1 /* StopWhimRecordingIntent.swift in Sources */,
 				2DF711C51AC87A416B096240 /* WhimShortcutsProvider.swift in Sources */,
+				A666EE93925ADF8FA3725887 /* OpenWatchRecorderIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -961,8 +989,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				F60B53E4DEDAF6369B054FA0 /* WatchModel.integration.test.swift in Sources */,
-				A20261112000000000000001 /* WhimComplication.test.swift in Sources */,
 				A20261112000000000000002 /* WhimComplication.swift in Sources */,
+				67CB18EFD81EBF15846B40FC /* WhimComplication.test.swift in Sources */,
+				E1396D6C78DEDF45311A6694 /* RecordWhimControlLabel.swift in Sources */,
+				A7F115C5729965405C7E874F /* RecordWhimControl.test.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1164,7 +1194,7 @@
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = app.whim.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
@@ -1180,9 +1210,11 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				DEBUG_INFORMATION_FORMAT = "";
+				GCC_OPTIMIZATION_LEVEL = s;
 				ONLY_ACTIVE_ARCH = YES;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 			};
 			name = DebugBenchmark;
 		};
@@ -1212,10 +1244,12 @@
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = N896F4D4TA;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.2.4;
 				PRODUCT_BUNDLE_IDENTIFIER = "app.whim.ios.performance-tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1287,7 +1321,7 @@
 				PODFILE_DIR = "$(SRCROOT)";
 				SDKROOT = iphoneos;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_ENABLE_EXPLICIT_MODULES = NO;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -1363,7 +1397,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
@@ -1387,7 +1421,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = app.whim.ios.watchkitapp.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
@@ -1670,7 +1704,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = app.whim.ios.watchkitapp.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
@@ -1777,10 +1811,12 @@
 			buildSettings = {
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = N896F4D4TA;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.2.4;
 				PRODUCT_BUNDLE_IDENTIFIER = "app.whim.ios.performance-tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -1806,16 +1842,19 @@
 				ARCHS = arm64;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "";
 				DEVELOPMENT_TEAM = N896F4D4TA;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_OPTIMIZATION_LEVEL = s;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 1.2.4;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = "app.whim.ios.performance-tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;

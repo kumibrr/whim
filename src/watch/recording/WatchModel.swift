@@ -85,7 +85,7 @@ final class WatchModel {
 
     /// Scene reactivation restores state. It cannot distinguish wrist-down from an icon tap,
     /// so only first launch or an explicit Record command may begin a new capture.
-    func activate(captureURL: URL? = nil) async {
+    func activate(captureURL: URL? = nil, startOnLaunch: Bool = true) async {
         guard !activating else { return }
         activating = true
         observeIfNeeded()
@@ -96,7 +96,8 @@ final class WatchModel {
             self.captureReady = true
             if revision == self.captureRevision { self.recording = startup.recording }
             if self.recording != nil { self.showsRecent = false }
-            if captureURL == nil, !self.activated, self.recording == nil, self.permission == .granted, !self.captureBusy {
+            if startOnLaunch, captureURL == nil, !self.activated, self.recording == nil,
+               self.permission == .granted, !self.captureBusy {
                 self.captureBusy = true
                 defer { self.captureBusy = false }
                 self.lastCaptureCommand = .start
@@ -181,8 +182,10 @@ final class WatchModel {
     private func finishCapturePresentation() {
         let wasRecording = recording != nil
         recording = nil
+        elapsed = 0
         peakPowerDBFS = -160
         recordingTone = 0
+        warned = false
         if wasRecording { haptic(.stop) }
     }
     func isActing(on id: NoteID) -> Bool { noteActions[id] != nil }
@@ -260,9 +263,14 @@ final class WatchModel {
                 guard let self else { return }
                 switch event.type {
                 case .recordingStarted:
+                    let isNewSession = self.recording?.sessionID != event.recording?.sessionID
                     self.showsRecent = false
                     self.captureRevision += 1
                     self.recording = event.recording
+                    if isNewSession {
+                        self.elapsed = 0
+                        self.warned = false
+                    }
                     self.peakPowerDBFS = -160
                     self.recordingTone = 0
                 case .recordingStopped, .recordingDiscarded:

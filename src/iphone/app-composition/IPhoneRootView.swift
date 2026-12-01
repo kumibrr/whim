@@ -54,10 +54,16 @@ struct IPhoneRootView: View {
                 defer { handlingLink = false }
                 await model.closeHistory()
                 #if DEBUG
-                // Installed journeys exercise the production shortcut with fixture audio.
-                if url.host == "record-shortcut", ProcessInfo.processInfo.arguments.contains("-WhimFixtureAudio") {
-                    await model.perform { _ = try await RecordWhimIntent(runtime: .shared).perform() }
-                    return
+                // Installed journeys exercise the production App Intents with fixture audio.
+                if ProcessInfo.processInfo.arguments.contains("-WhimFixtureAudio") {
+                    if url.host == "record-shortcut" {
+                        await model.perform { _ = try await RecordWhimIntent(runtime: .shared).perform() }
+                        return
+                    }
+                    if url.host == "record-control" {
+                        await model.perform { _ = try await OpenIPhoneRecorderIntent(runtime: .shared).perform() }
+                        return
+                    }
                 }
                 #endif
                 guard await model.prepareForNavigation() else { return }

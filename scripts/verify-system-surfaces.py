@@ -2,6 +2,7 @@
 """Validate the built app/extension contract, including simulated signing entitlements."""
 import json
 import plistlib
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,6 +22,11 @@ for target, platform, bundle, suffix, group in [
     ('WhimWatch', 'watchsimulator', watch, 'app', 'group.app.whim.watch.shared'),
     ('WhimComplication', 'watchsimulator', watch / 'PlugIns/WhimComplication.appex', 'appex', 'group.app.whim.watch.shared'),
 ]:
+    catalog = bundle / 'Assets.car'
+    assert catalog.is_file(), f'{target}: missing asset catalog'
+    assets = json.loads(subprocess.check_output(['xcrun', '--sdk', platform, 'assetutil', '--info', str(catalog)]))
+    assert any(asset.get('Name') == 'whim.small.symbol' and asset.get('AssetType') == 'Vector Glyph'
+               for asset in assets), f'{target}: missing compact Whim logo symbol'
     info = plist(bundle / 'Info.plist')
     assert info.get('CFBundleVersion'), f'{target}: missing build version'
     signing = plist(intermediates / f'Debug-{platform}/{target}.build/{target}.{suffix}-Simulated.xcent')
@@ -36,13 +42,32 @@ for target, platform, bundle, suffix, group in [
 assert plist(iphone / 'Info.plist')['NSSupportsLiveActivities'] is True
 assert 'processing' in plist(iphone / 'Info.plist').get('UIBackgroundModes', []), 'iPhone: background maintenance is not enabled'
 assert plist(iphone / 'Info.plist').get('BGTaskSchedulerPermittedIdentifiers') == ['app.whim.maintenance'], 'iPhone: maintenance identifier is not permitted'
+watch_extension = watch / 'PlugIns/WhimComplication.appex'
+for bundle in [watch, watch_extension]:
+    metadata_path = bundle / 'Metadata.appintents/extract.actionsdata'
+    assert metadata_path.is_file(), f'{bundle.name}: missing Watch control intent metadata'
+    actions = json.loads(metadata_path.read_text())['actions']
+    assert 'OpenWatchRecorderIntent' in actions, f'{bundle.name}: missing Watch control intent'
+    action = actions['OpenWatchRecorderIntent']
+    protocols = action.get('systemProtocols', [])
+    assert 'com.apple.link.systemProtocol.OpenEntity' in protocols, 'Watch control must use OpenIntent'
+    assert action['supportedModes'] == 2, 'Watch control must open the app before performing'
+    assert action['allowedTargets'] == [{'type': 1}], 'Watch control must execute in the main app'
+    assert 'com.apple.link.systemProtocol.AudioRecording' not in protocols
 for bundle in [iphone, watch]:
     assert 'audio' in plist(bundle / 'Info.plist').get('UIBackgroundModes', []), f'{bundle.name}: background audio recording is not enabled'
     metadata = json.loads((bundle / 'Metadata.appintents/extract.actionsdata').read_text())
     actions = metadata['actions']
     for name, title in [('RecordWhimIntent', 'Record a Whim'), ('StopWhimRecordingIntent', 'Stop Whim Recording')]:
         assert actions[name]['title']['key'] == title
-        assert 'com.apple.link.systemProtocol.AudioRecording' in actions[name]['systemProtocols']
+        audio_recording_intent = 'com.apple.link.systemProtocol.AudioRecording' in actions[name].get('systemProtocols', [])
+        if bundle == watch and name == 'RecordWhimIntent':
+            assert not audio_recording_intent, 'Watch Record must use the foreground recorder without AudioRecordingIntent'
+            assert actions[name]['openAppWhenRun'] is True, 'Watch Record must open Whim on watchOS 11'
+            # IntentModes.foreground(.immediate) (2): open Whim before performing.
+            assert actions[name]['supportedModes'] == 2, 'Watch Record must require immediate foreground execution'
+        else:
+            assert audio_recording_intent
         shortcuts = [item for item in metadata['autoShortcuts'] if item['actionIdentifier'] == name]
         assert len(shortcuts) == 1, f'{bundle.name}: missing or duplicate {title}'
         assert shortcuts[0]['shortTitle']['key'] == title
@@ -54,11 +79,17 @@ for bundle in [iphone, watch]:
         assert actions['StopWhimRecordingIntent']['openAppWhenRun'] is False
         extension = json.loads((iphone / 'PlugIns/WhimLiveActivity.appex/Metadata.appintents/extract.actionsdata').read_text())['actions']
         for metadata_actions in [actions, extension]:
-            # Controls run intents in the widget extension unless LiveActivityIntent routes them to the app process.
+            assert 'OpenIPhoneRecorderIntent' in metadata_actions, 'iPhone control needs an app-opening action to stay off Apple Watch'
+            control = metadata_actions['OpenIPhoneRecorderIntent']
+            assert 'com.apple.link.systemProtocol.OpenEntity' in control.get('systemProtocols', [])
+            assert control['supportedModes'] == 2, 'iPhone control must require foreground execution'
+            assert control['openAppWhenRun'] is True, 'iOS 18 must open Whim for the control'
+            assert control['allowedTargets'] == [{'type': 1}], 'iPhone control must execute in the main app'
+            # LiveActivityIntent routes the recording shortcuts and Live Activity Stop to the app process.
             for intent in ['RecordWhimIntent', 'StopWhimRecordingIntent']:
                 assert 'com.apple.link.systemProtocol.SessionStarting' in metadata_actions[intent]['systemProtocols'], f'{intent} must run in the app process'
             # IntentModes.background (1) + foreground(.dynamic) (8): prefer
             # background capture while retaining permission recovery in Whim.
             assert metadata_actions['RecordWhimIntent']['supportedModes'] == 9, 'Record must prefer background execution in both bundles'
 
-print('Built system surfaces: four App Groups, extension embedding, Live Activity support, and recording shortcuts verified.')
+print('Built system surfaces: four App Groups, extension embedding, Live Activity support, recording shortcuts, and control symbols verified.')

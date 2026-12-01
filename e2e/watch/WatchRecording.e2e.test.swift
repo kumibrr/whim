@@ -2,15 +2,29 @@ import XCTest
 
 @MainActor
 final class WatchRecordingUITests: XCTestCase {
-    func testSpeechThenSilenceSavesAndSendsWithoutTappingStop() async throws {
+    func testWatchControlOpensTheRecorderAndStartsCapture() throws {
+        guard #available(watchOS 26, *) else { throw XCTSkip("Watch controls require watchOS 26") }
+        let app = XCUIApplication()
+        // Suppress icon-launch capture to exercise the control's app-side intent.
+        app.launchArguments = WatchUITestConfiguration.arguments + [
+            "-WhimCaptureURL", "other://record", "-WhimWatchControlIntent",
+        ]
+        app.launch()
+        XCTAssertTrue(app.buttons["watch-stop"].waitForExistence(timeout: 15))
+    }
+
+    func testRecordShortcutStartsOnceAndSilenceSavesAndSends() async throws {
         let base = try XCTUnwrap(ProcessInfo.processInfo.environment["WHIM_WATCH_WEBHOOK_URL"])
         var reset = URLRequest(url: URL(string: base + "/reset")!)
         reset.httpMethod = "POST"
         _ = try await URLSession.shared.data(for: reset)
         let app = XCUIApplication()
+        // Suppress normal icon-launch capture so only the shortcut can start a session.
         app.launchArguments = WatchUITestConfiguration.arguments + ["-WhimWatchConfigured",
+            "-WhimCaptureURL", "other://record", "-WhimRecordIntent",
             "-WhimFixtureWebhookURL", base + "/receive", "-WhimFixtureMeterSequence", "speech-then-silence"]
         app.launch()
+        XCTAssertTrue(app.buttons["watch-stop"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["watch-record"].waitForExistence(timeout: 20), "Silence must return capture to idle")
         app.swipeUp()
         XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 10))

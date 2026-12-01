@@ -106,6 +106,10 @@ end
 
 watch_tests = project.targets.find { |target| target.name == 'WhimWatchTests' }
 watch_tests ||= project.new_target(:unit_test_bundle, 'WhimWatchTests', :watchos, '11.0')
+# The Watch test bundle also exercises the complication's presentation directly.
+watch_test_sources.concat(project.files.select do |ref|
+  %w[../src/widgets/recording-complication/WhimComplication.swift ../src/widgets/recording-complication/WhimComplication.test.swift].include?(ref.path)
+end)
 watch_tests.source_build_phase.files.each { |entry| entry.remove_from_project unless watch_test_sources.include?(entry.file_ref) }
 watch_test_sources.each { |source| watch_tests.add_file_references([source]) unless watch_tests.source_build_phase.files_references.include?(source) }
 watch_tests.add_dependency(watch_target) unless watch_tests.dependencies.any? { |dependency| dependency.target == watch_target }
@@ -185,14 +189,18 @@ intent_refs = Dir.glob(File.join(repository_root, 'src/intents/**/*.swift')).rej
   intent_refs.each { |ref| host.add_file_references([ref]) unless host.source_build_phase.files_references.include?(ref) }
 end
 widget_group = virtual_group(project, 'WhimWidgets')
-[[:ios, 'WhimLiveActivity', app_target, '18.0', 'app.whim.ios.activity', 'whim/whim.entitlements'],
- [:watchos, 'WhimComplication', watch_target, '11.0', 'app.whim.ios.watchkitapp.complication', 'WhimWatch.entitlements']].each do |platform, name, host, version, identifier, entitlements|
+[[:ios, 'WhimLiveActivity', app_target, '18.0', 'app.whim.ios.activities', 'whim/whim.entitlements'],
+ [:watchos, 'WhimComplication', watch_target, '11.0', 'app.whim.ios.watchkitapp.complications', 'WhimWatch.entitlements']].each do |platform, name, host, version, identifier, entitlements|
   target = project.targets.find { |candidate| candidate.name == name } || project.new_target(:app_extension, name, platform, version)
   configure_target(target, identifier, version)
   paths = Dir.glob(File.join(repository_root, 'src/widgets/app-composition/*.swift'))
-  paths += Dir.glob(File.join(repository_root, platform == :ios ? 'src/widgets/{recording-activity,recording-control}/*.swift' : 'src/widgets/recording-complication/*.swift'))
+  paths += Dir.glob(File.join(repository_root, platform == :ios ? 'src/widgets/{recording-activity,recording-control}/*.swift' : 'src/widgets/{recording-complication,recording-control}/*.swift'))
   refs = paths.reject(&test_source).map { |path| file_reference(widget_group, '../' + path.delete_prefix(repository_root + '/')) }
-  refs += intent_refs.reject { |ref| ref.path.end_with?('/WhimShortcutsProvider.swift') } if platform == :ios
+  if platform == :ios
+    refs += intent_refs.reject { |ref| ref.path.end_with?('/WhimShortcutsProvider.swift', '/OpenWatchRecorderIntent.swift') }
+  else
+    refs += intent_refs.select { |ref| ref.path.end_with?('/OpenWatchRecorderIntent.swift') }
+  end
   target.source_build_phase.files.each { |entry| entry.remove_from_project unless refs.include?(entry.file_ref) }
   refs.each { |ref| target.add_file_references([ref]) unless target.source_build_phase.files_references.include?(ref) }
   unless target.package_product_dependencies.any? { |dependency| dependency.product_name == 'WhimCore' }
@@ -230,6 +238,12 @@ surface_paths += Dir.glob(File.join(repository_root, 'src/iphone/appearance/*.in
 surface_refs = surface_paths.map { |path| file_reference(surface_group, '../' + path.delete_prefix(repository_root + '/')) }
 surface_tests.source_build_phase.files.each { |entry| entry.remove_from_project unless surface_refs.include?(entry.file_ref) }
 surface_refs.each { |ref| surface_tests.add_file_references([ref]) unless surface_tests.source_build_phase.files_references.include?(ref) }
+watch_control_tests = surface_refs.select do |ref|
+  %w[RecordWhimControlLabel.swift RecordWhimControl.test.swift].include?(File.basename(ref.path))
+end
+watch_control_tests.each do |ref|
+  watch_tests.add_file_references([ref]) unless watch_tests.source_build_phase.files_references.include?(ref)
+end
 surface_tests.add_dependency(app_target) unless surface_tests.dependencies.any? { |dependency| dependency.target == app_target }
 unless surface_tests.package_product_dependencies.any? { |dependency| dependency.product_name == 'WhimCore' }
   product = project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)
@@ -266,7 +280,7 @@ end
 
 # Onboarding and widget surfaces share the compact Whim artwork.
 widget_assets = file_reference(widget_group, '../src/widgets/app-composition/WidgetAssets.xcassets')
-project.targets.select { |target| %w[whim WhimLiveActivity WhimComplication WhimSystemSurfaceTests].include?(target.name) }.each do |target|
+project.targets.select { |target| %w[whim WhimWatch WhimLiveActivity WhimComplication WhimSystemSurfaceTests].include?(target.name) }.each do |target|
   unless target.resources_build_phase.files_references.include?(widget_assets)
     target.resources_build_phase.add_file_reference(widget_assets)
   end
@@ -279,7 +293,7 @@ end
 # Dedicated native Cloud Test products carry their frozen input into the
 # source-free test-without-building phase. Nothing is bundled in the app.
 performance_tests = project.targets.find { |target| target.name == 'WhimPerformanceTests' } || project.new_target(:ui_test_bundle, 'WhimPerformanceTests', :ios, '18.0')
-configure_target(performance_tests, 'app.whim.ios.performancetests', '18.0')
+configure_target(performance_tests, 'app.whim.ios.performance-tests', '18.0')
 performance_group = virtual_group(project, 'WhimPerformanceTests')
 %w[../e2e/iphone/Performance.e2e.test.swift ../benchmarks/support/BenchmarkMetrics.swift].each do |path|
   ref = file_reference(performance_group, path)

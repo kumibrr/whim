@@ -89,6 +89,30 @@ final class WatchModelIntegrationTests: XCTestCase {
         XCTAssertEqual(model.peakPowerDBFS, -160)
     }
 
+    func testMaximumDurationWarningResetsWhenSessionStopsAndNextSessionStarts() async throws {
+        let fixture = try WatchFixture()
+        defer { fixture.remove() }
+        let model = WatchModel(client: fixture.client, haptic: { _ in })
+        await model.activate()
+
+        await fixture.microphone.emit(.elapsed(290))
+        for _ in 0..<100 where !model.warned { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.warned)
+        XCTAssertEqual(model.elapsed, 290)
+
+        await model.stop()
+        XCTAssertNil(model.recording)
+        XCTAssertFalse(model.warned, "Stopping must clear the five-minute warning")
+        XCTAssertEqual(model.elapsed, 0, "Stopping must reset elapsed display")
+
+        _ = try await CaptureEntryService(client: fixture.client, source: .appleWatch).record()
+        for _ in 0..<100 where model.recording == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(model.recording)
+        XCTAssertFalse(model.warned, "A new Recording Session must not inherit a prior warning")
+        XCTAssertEqual(model.elapsed, 0, "A new Recording Session must start elapsed at zero")
+        await model.discard()
+    }
+
     func testMeasuredToneShapesTheWaveformAndResetsForTheNextSession() async throws {
         let fixture = try WatchFixture()
         defer { fixture.remove() }

@@ -302,11 +302,13 @@ The WidgetKit complication supports Circular, Corner, Rectangular, and Inline sl
 
 ## App Intents, Lock Screen control, Action button, and Live Activity
 
-Whim defines separate "Record a Whim" and "Stop Whim Recording" App Shortcuts. The recording intent conforms to `AudioRecordingIntent`; starting it creates and maintains the required Live Activity for the full recording. On iPhone, a second Record invocation stops the active Recording Session and runs the normal save-and-send workflow; a subsequent invocation starts a new session. On Watch, repeated Record focuses the active recorder. The separate Stop shortcut remains idempotent.
+Whim defines separate "Record a Whim" and "Stop Whim Recording" App Shortcuts. On iPhone, the Record intent conforms to `AudioRecordingIntent` and maintains a Live Activity for the full Recording Session. A second Record invocation stops the session and runs the normal save-and-send Workflow. A subsequent invocation starts a new session. On Watch, Record opens Whim and hands the request to the visible recorder, which starts a session or focuses the active one. The separate Stop shortcut remains idempotent.
+
+On watchOS 26 and later, Whim also provides a Watch-local “Record a Whim” WidgetKit control with the compact Whim logo symbol. On Apple Watch Ultra, it can be assigned to the Action button under Control. It opens the Watch app and hands the request to the same recorder as the shortcut. The Watch picker should offer only Whim’s Watch control. Reselect it if upgrading from a prior assignment to the paired iPhone.
 
 On iPhone, the Live Activity displays elapsed time and Stop on the Lock Screen and Dynamic Island. The activity appears in the paired Watch Smart Stack where supported. Missing permission routes into Whim with an explanation instead of silently failing.
 
-On iOS 18 and later, Whim provides a “Record a Whim” WidgetKit control that the user can add to the Lock Screen. It invokes the same recording intent to start capture while the iPhone remains locked, after microphone permission has been granted. It is available before a Recording Session exists; the Live Activity supplies elapsed time and Stop after capture starts.
+On iOS 18 and later, Whim provides a “Record a Whim” WidgetKit control that the user can add to the Lock Screen. The control requires local authentication and opens Whim before invoking the shared recording action. A locked iPhone must authenticate before capture starts. Opening the iPhone app makes this control ineligible for mirroring to a paired Watch. The Live Activity supplies elapsed time and Stop after capture starts.
 
 On supported iPhones, the user can assign the “Record a Whim” App Shortcut to the Action button in system Settings. Activating it starts capture while locked or unlocked. Repeating the Action button, Siri shortcut, or Lock Screen control during capture stops the active Recording Session, ends its Live Activity, saves one Note, and begins Delivery. Offline Notes remain Queued; missing configuration leaves the saved Note in Setup required. Both routes use the same local recorder and required Live Activity lifecycle as other intent entry points. Missing permission routes into Whim with an explanation; any required system authentication is respected. Locked recording is a physical-device acceptance requirement, not satisfied by merely opening the app.
 
@@ -428,7 +430,7 @@ Required iPhone E2E journeys include:
 
 Required Watch E2E journeys include:
 
-- Start from app launch and complication launch context
+- Start from app launch, complication launch context, and the Record shortcut and Watch control handoffs
 - Stop, discard, play, retry, and delete
 - Preserve the active recorder across simulated wrist-down and background transitions
 - Queue without configuration and reflect configuration synchronization
@@ -448,7 +450,7 @@ Every pull request runs unit, integration, iPhone E2E, and Watch E2E suites. A f
 A paired physical iPhone and Apple Watch must verify:
 
 - Capture from the app, iPhone Lock Screen recording control, complication, App Shortcut, Siri, and supported Action-button entry points
-- On a supported physical iPhone, configure the Lock Screen control and Action-button shortcut; start from each while locked, repeat Record to stop and send exactly one Note, start a new session with the next invocation, and independently stop through the Live Activity
+- On a supported physical iPhone, configure the Lock Screen control and Action-button shortcut. Verify the control authenticates and opens Whim before capture, and verify the shortcut starts capture while locked. Repeat Record to stop and send exactly one Note, start a new session with the next invocation, and independently stop through the Live Activity.
 - Repeat both iPhone routes with the app not running, with microphone permission missing, and with Live Activities unavailable; verify permission guidance and that activity-start failure leaves no intent-owned capture running
 - Locked-iPhone, wrist-down Watch, and five-minute recording
 - Live Activity, Dynamic Island, Smart Stack, and Stop intent

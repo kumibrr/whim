@@ -545,6 +545,24 @@ final class RecordingServiceTests: XCTestCase {
         XCTAssertEqual(received, [.elapsed(1), .peakPower(-22), .routeChanged])
     }
 
+    // Break: non-finite or negative elapsed readings trigger maximum-duration warning or stop.
+    func testNonFiniteOrNegativeElapsedDoesNotTriggerWarningOrStop() async throws {
+        let harness = RecordingHarness()
+        let events = await harness.service.events()
+        _ = try await harness.service.start(source: .appleWatch)
+        await harness.recorder.completeOnStop(duration: 2, peakPowerDBFS: -20)
+
+        await harness.recorder.emit(.elapsed(.nan))
+        await harness.recorder.emit(.elapsed(.infinity))
+        await harness.recorder.emit(.elapsed(-5))
+        await harness.recorder.emit(.elapsed(1))
+
+        await assertNextEvent(.elapsed(1), from: events)
+        let stopCount = await harness.recorder.readStopCount()
+        XCTAssertEqual(stopCount, 0)
+        _ = try await harness.service.stop()
+    }
+
     // Break: the exact meaningful-power boundary is treated as exceeding the threshold.
     func testExactSilenceThresholdIsDiscardedWhenShorterThanOneSecond() async throws {
         let harness = RecordingHarness()

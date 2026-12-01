@@ -1,6 +1,17 @@
 import SwiftUI
 import WhimCore
 import WatchKit
+import WidgetKit
+
+/// Retains a shortcut request if App Intents performs it before the Watch scene is ready.
+@MainActor @Observable
+final class WatchRecordRequest {
+    static let shared = WatchRecordRequest()
+    private(set) var pendingID: UUID?
+
+    func submit() { pendingID = UUID() }
+    func consume() { pendingID = nil }
+}
 
 @main
 struct WhimWatchApp: App {
@@ -16,7 +27,18 @@ struct WhimWatchApp: App {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("watch-root")
-            .task { await launch() }
+            .task {
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("-WhimRecordIntent") {
+                    _ = try? await RecordWhimIntent().perform()
+                }
+                if #available(watchOS 26.0, *),
+                   ProcessInfo.processInfo.arguments.contains("-WhimWatchControlIntent") {
+                    _ = try? await OpenWatchRecorderIntent().perform()
+                }
+                #endif
+                await launch()
+            }
         }
     }
     @MainActor private func launch() async {
@@ -26,6 +48,10 @@ struct WhimWatchApp: App {
         #endif
         starting = true
         defer { starting = false }
+        if #available(watchOS 26.0, *) {
+            // Rebuild the preview against the current extension bundle after a reinstall.
+            ControlCenter.shared.reloadControls(ofKind: "app.whim.record")
+        }
         do { model = WatchModel(client: try await WhimRuntime.shared.service()); error = nil }
         catch { self.error = ActionableFailure(error, operation: .preparation) }
     }

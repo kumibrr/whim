@@ -15,7 +15,13 @@ appId: app.whim.ios
     id: BackButton
 - tapOn:
     id: BackButton
-- runFlow: flows/invoke-record-shortcut.yaml
+# Open the app with the iPhone control action and stop capture with the shortcut.
+- openLink: whim://record-control
+- runFlow:
+    when:
+      visible: Open
+    commands:
+      - tapOn: Open
 - extendedWaitUntil:
     visible:
       id: recorder-panel

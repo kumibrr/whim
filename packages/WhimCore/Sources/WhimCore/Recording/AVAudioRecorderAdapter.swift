@@ -51,6 +51,7 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
     private let lock = NSLock()
     private let operationLock = NSLock()
     private let makeHardware: AudioRecorderHardwareFactory
+    private let deactivateSessionOverride: (@Sendable () -> Void)?
     private let eventStream: AsyncStream<RecordingEvent>
     private let continuation: AsyncStream<RecordingEvent>.Continuation
     private var hardware: (any AudioRecorderHardware)?
@@ -67,8 +68,12 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
         #endif
     }
 
-    public init(makeHardware: @escaping AudioRecorderHardwareFactory) {
+    public init(
+        makeHardware: @escaping AudioRecorderHardwareFactory,
+        deactivateSession: (@Sendable () -> Void)? = nil
+    ) {
         self.makeHardware = makeHardware
+        self.deactivateSessionOverride = deactivateSession
         let pair = AsyncStream.makeStream(of: RecordingEvent.self)
         eventStream = pair.stream
         continuation = pair.continuation
@@ -163,7 +168,7 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
             }
             guard let (meterTask, duration, peak) = terminal else { return }
             meterTask?.cancel()
-            deactivateAudioSession()
+            deactivateAudioSessionIfIdle()
             if successfully {
                 continuation.yield(.encoderCompleted(duration: duration, peakPowerDBFS: peak))
             } else {
@@ -246,7 +251,25 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
         #endif
     }
 
+    private func deactivateAudioSessionIfIdle() {
+        if Thread.isMainThread {
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                self.operationLock.withLock {
+                    guard self.lock.withLock({ self.hardware == nil }) else { return }
+                    self.deactivateAudioSession()
+                }
+            }
+            return
+        }
+        deactivateAudioSession()
+    }
+
     private func deactivateAudioSession() {
+        if let deactivateSessionOverride {
+            deactivateSessionOverride()
+            return
+        }
         #if os(watchOS)
         WatchAudioSessionAdapter().deactivate()
         #elseif os(iOS)
@@ -255,10 +278,48 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
     }
 }
 
+/// Guards AVAudioRecorder.currentTime against CoreAudio stream-reconfiguration spikes
+/// and preserves the final duration after isRecording flips to false.
+struct RecorderElapsedClock: Sendable {
+    private var startedAt: TimeInterval?
+    private var lastElapsed: TimeInterval = 0
+    private var frozenElapsed: TimeInterval?
+
+    mutating func begin(at now: TimeInterval) {
+        startedAt = now
+        lastElapsed = 0
+        frozenElapsed = nil
+    }
+
+    mutating func elapsed(reported: TimeInterval, now: TimeInterval, isRecording: Bool) -> TimeInterval {
+        if let frozenElapsed { return frozenElapsed }
+        guard let startedAt else { return 0 }
+        let wallElapsed = max(0, now - startedAt)
+        guard isRecording else {
+            lastElapsed = max(lastElapsed, wallElapsed)
+            return lastElapsed
+        }
+        let withinWallWindow = reported.isFinite && reported >= 0
+            && reported <= wallElapsed + 0.5
+            && reported + 1.0 >= wallElapsed
+        let next = withinWallWindow ? max(lastElapsed, reported) : max(lastElapsed, wallElapsed)
+        lastElapsed = next
+        return next
+    }
+
+    mutating func freeze(reported: TimeInterval, now: TimeInterval, isRecording: Bool) -> TimeInterval {
+        if let frozenElapsed { return frozenElapsed }
+        let final = elapsed(reported: reported, now: now, isRecording: isRecording)
+        frozenElapsed = final
+        return final
+    }
+}
+
 private final class AVFoundationRecorderHardware: NSObject, AVAudioRecorderDelegate, AudioRecorderHardware,
     @unchecked Sendable {
     private let recorder: AVAudioRecorder
     private let lock = NSLock()
+    private var clock = RecorderElapsedClock()
     private var eventHandler: (@Sendable (AudioRecorderHardwareEvent) -> Void)?
 
     init(url: URL) throws {
@@ -269,20 +330,43 @@ private final class AVFoundationRecorderHardware: NSObject, AVAudioRecorderDeleg
     }
 
     var isRecording: Bool { recorder.isRecording }
-    var elapsedTime: TimeInterval { recorder.currentTime }
+    var elapsedTime: TimeInterval {
+        let reported = recorder.currentTime
+        let recording = recorder.isRecording
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock { clock.elapsed(reported: reported, now: now, isRecording: recording) }
+    }
     var peakPowerDBFS: Float { recorder.peakPower(forChannel: 0) }
 
     func setEventHandler(_ handler: @escaping @Sendable (AudioRecorderHardwareEvent) -> Void) {
         lock.withLock { eventHandler = handler }
     }
     func prepareToRecord() -> Bool { recorder.prepareToRecord() }
-    func record() -> Bool { recorder.record() }
+    func record() -> Bool {
+        guard recorder.record() else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.withLock { clock.begin(at: now) }
+        return true
+    }
     func updateMeters() { recorder.updateMeters() }
-    func stop() { recorder.stop() }
+    func stop() {
+        let reported = recorder.currentTime
+        let recording = recorder.isRecording
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.withLock { _ = clock.freeze(reported: reported, now: now, isRecording: recording) }
+        recorder.stop()
+    }
     func deleteRecording() -> Bool { recorder.deleteRecording() }
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        lock.withLock { eventHandler }?(.finished(successfully: flag))
+        let reported = recorder.currentTime
+        let recording = recorder.isRecording
+        let now = ProcessInfo.processInfo.systemUptime
+        let handler = lock.withLock { () -> (@Sendable (AudioRecorderHardwareEvent) -> Void)? in
+            _ = clock.freeze(reported: reported, now: now, isRecording: recording)
+            return eventHandler
+        }
+        handler?(.finished(successfully: flag))
     }
 
     func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
