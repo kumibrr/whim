@@ -10,8 +10,27 @@ struct ConnectivityJournal: Sendable {
         database = try DatabaseQueue(path: databaseURL.path, configuration: config)
         try database.write { db in
             try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_applied (id TEXT PRIMARY KEY NOT NULL)")
-            try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_inbox (id TEXT PRIMARY KEY, envelope BLOB NOT NULL)")
+            try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_inbox (id TEXT PRIMARY KEY, envelope BLOB NOT NULL, is_reset INTEGER, note_id TEXT)")
+            let inboxColumns = try db.columns(in: "peer_inbox").map(\.name)
+            if !inboxColumns.contains("is_reset") {
+                try db.execute(sql: "ALTER TABLE peer_inbox ADD COLUMN is_reset INTEGER")
+                try db.execute(sql: "UPDATE peer_inbox SET is_reset = 0")
+                for row in try Row.fetchAll(db, sql: "SELECT id, envelope FROM peer_inbox") {
+                    if try ConnectivityEnvelope.decode(row["envelope"]).payload == .reset {
+                        try db.execute(sql: "UPDATE peer_inbox SET is_reset = 1 WHERE id = ?", arguments: [row["id"] as String])
+                    }
+                }
+            }
+            // NULL is an unclassified envelope written by an older process.
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS peer_inbox_resets ON peer_inbox(id) WHERE is_reset IS NOT 0")
+            if !inboxColumns.contains("note_id") {
+                try db.execute(sql: "ALTER TABLE peer_inbox ADD COLUMN note_id TEXT")
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS peer_inbox_note ON peer_inbox(note_id, id)")
             try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_outbox (key TEXT PRIMARY KEY, id TEXT NOT NULL, envelope BLOB NOT NULL, file TEXT, submitted INTEGER NOT NULL DEFAULT 0)")
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS peer_outbox_message_id ON peer_outbox(id)")
+            // SQLite keeps equal submitted values in rowid order within this index.
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS peer_outbox_pending ON peer_outbox(submitted) WHERE submitted = 0")
             try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_state (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
             try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_audio_handoffs (note_id TEXT NOT NULL, generation_key TEXT NOT NULL, generation BLOB NOT NULL, accepted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (note_id, generation_key))")
             // Older builds recorded valid handoff acceptance on file outbox entries.
@@ -26,16 +45,57 @@ struct ConnectivityJournal: Sendable {
     }
     func append(_ envelope: ConnectivityEnvelope) throws {
         try database.write { db in
-            try db.execute(sql: "INSERT OR IGNORE INTO peer_inbox (id, envelope) VALUES (?, ?)",
-                arguments: [envelope.messageID.uuidString, try envelope.sanitized.encoded()])
+            try db.execute(sql: "INSERT OR IGNORE INTO peer_inbox (id, envelope, is_reset, note_id) VALUES (?, ?, ?, ?)",
+                arguments: [envelope.messageID.uuidString, try envelope.sanitized.encoded(), envelope.payload == .reset,
+                            envelope.payload.noteID?.rawValue.uuidString ?? ""])
         }
     }
     func inbox() throws -> [ConnectivityEnvelope] {
+        let entries = try database.read { db in
+            try Row.fetchAll(db, sql: "SELECT id, envelope, note_id FROM peer_inbox ORDER BY id").map { row in
+                (id: row["id"] as String, envelope: try ConnectivityEnvelope.decode(row["envelope"]),
+                 unclassified: (row["note_id"] as String?) == nil)
+            }
+        }
+        // Full replay already validates every payload. Classify legacy rows here, off the capture path.
+        let legacy = entries.filter { $0.unclassified }
+        if !legacy.isEmpty {
+            try database.write { db in
+                for entry in legacy {
+                    try db.execute(sql: "UPDATE peer_inbox SET note_id = ? WHERE id = ? AND note_id IS NULL",
+                        arguments: [entry.envelope.payload.noteID?.rawValue.uuidString ?? "", entry.id])
+                }
+            }
+        }
+        return entries.map { $0.envelope }
+    }
+    func inbox(noteID: NoteID) throws -> [ConnectivityEnvelope] {
         try database.read { db in
-            try Data.fetchAll(db, sql: "SELECT envelope FROM peer_inbox ORDER BY id").map(ConnectivityEnvelope.decode)
+            // NULL is still possible when another process writes using the earlier schema.
+            try Row.fetchAll(db, sql: """
+                SELECT id, envelope FROM peer_inbox WHERE note_id = ?
+                UNION ALL SELECT id, envelope FROM peer_inbox WHERE note_id IS NULL
+                ORDER BY id
+                """, arguments: [noteID.rawValue.uuidString])
+                .map { try ConnectivityEnvelope.decode($0["envelope"]) }
+                .filter { $0.payload.noteID == noteID }
         }
     }
-    struct Outgoing: Sendable { let envelope: ConnectivityEnvelope; let file: URL? }
+    func inboxResets() throws -> [ConnectivityEnvelope] {
+        try database.read { db in
+            try Data.fetchAll(db, sql: "SELECT envelope FROM peer_inbox WHERE is_reset IS NOT 0 ORDER BY id")
+                .map(ConnectivityEnvelope.decode).filter { $0.payload == .reset }
+        }
+    }
+    struct Outgoing: Sendable {
+        let envelope: ConnectivityEnvelope
+        let file: URL?
+
+        init(envelope: ConnectivityEnvelope, file: URL? = nil) {
+            self.envelope = envelope
+            self.file = file
+        }
+    }
     func pendingAudioNoteIDs() throws -> Set<NoteID> {
         try database.read { db in
             var ids = Set(try Data.fetchAll(db, sql: "SELECT envelope FROM peer_outbox WHERE file IS NOT NULL AND submitted != 2")
@@ -61,6 +121,30 @@ struct ConnectivityJournal: Sendable {
     func enqueue(_ envelope: ConnectivityEnvelope, file: URL? = nil, resubmit: Bool = false, reset: ResetState? = nil) throws {
         try database.write { db in try Self.enqueue(envelope, file: file, resubmit: resubmit, reset: reset, db: db) }
     }
+    func enqueue(_ outgoing: [Outgoing]) throws {
+        try database.write { db in
+            for item in outgoing { try Self.enqueue(item.envelope, file: item.file, db: db) }
+        }
+    }
+
+    func enqueueWatchRecordingPreferences(_ transfer: WatchRecordingPreferencesTransfer,
+                                          expectedGeneration: ResetGeneration?) throws -> Bool {
+        try database.write { db in
+            let decoder = PropertyListDecoder()
+            let reset = try Data.fetchOne(db, sql: "SELECT value FROM peer_state WHERE key = 'reset'")
+                .map { try decoder.decode(ResetState.self, from: $0) }
+            let generation = reset?.generation ?? .initial
+            guard expectedGeneration == nil || expectedGeneration == generation else { return false }
+            let outgoing = try Data.fetchOne(db, sql: "SELECT value FROM peer_state WHERE key = 'watchRecordingOutgoing'")
+                .map { try decoder.decode(WatchRecordingPreferencesTransfer.self, from: $0) }
+            guard outgoing.map({ $0.revision <= transfer.revision }) ?? true else { return false }
+            try Self.enqueue(.init(generation: generation, payload: .watchRecordingPreferences(transfer)), db: db)
+            try db.execute(sql: "INSERT OR REPLACE INTO peer_state (key, value) VALUES ('watchRecordingOutgoing', ?)",
+                arguments: [try PropertyListEncoder().encode(transfer)])
+            return true
+        }
+    }
+
     private static func enqueue(_ envelope: ConnectivityEnvelope, file: URL? = nil, resubmit: Bool = false,
                                 reset: ResetState? = nil, db: Database) throws {
         struct Identity: Encodable { let generation: ResetGeneration; let payload: ConnectivityEnvelope.Payload; let file: Bool }

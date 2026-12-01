@@ -36,6 +36,11 @@ public protocol RecordingActivityManaging: Sendable {
     func start(_ recording: RecordingSnapshot) async throws
     func update(sessionID: RecordingSessionID, signal: RecordingSignal) async
     func end(sessionID: RecordingSessionID) async
+    func scheduleEnd(sessionID: RecordingSessionID) async
+}
+
+public extension RecordingActivityManaging {
+    func scheduleEnd(sessionID: RecordingSessionID) async { await end(sessionID: sessionID) }
 }
 
 public actor RecordingService {
@@ -349,7 +354,7 @@ public actor RecordingService {
                 && metrics.peakPowerDBFS <= RecordingLimits.meaningfulPeakPowerDBFS {
                 try files.deleteTemporary(sessionID: snapshot.sessionID)
                 try await store.discardRecordingSession(sessionID: snapshot.sessionID)
-                await activity?.end(sessionID: snapshot.sessionID)
+                await activity?.scheduleEnd(sessionID: snapshot.sessionID)
                 active = nil
                 serviceEventContinuation.yield(.finalized(nil))
                 return nil
@@ -360,7 +365,7 @@ public actor RecordingService {
                 duration: audio.duration, source: snapshot.source, captureOutcome: outcome, requiresReview: false,
                 audioURL: audio.url)
             let note = try await store.saveFinalized(finalized)
-            await activity?.end(sessionID: snapshot.sessionID)
+            await activity?.scheduleEnd(sessionID: snapshot.sessionID)
             active = nil
             serviceEventContinuation.yield(.finalized(note))
             return note

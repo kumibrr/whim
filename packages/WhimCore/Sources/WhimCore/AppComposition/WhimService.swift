@@ -53,6 +53,7 @@ public actor WhimService: WhimClient {
     private var maintenanceGeneration = 0
     private var maintenancePaused = false
     private var preparationTask: Task<Void, Error>?
+    private var preparedPeerRecoveryTask: Task<Void, Error>?
     private var recordingEventTask: Task<Void, Never>?
     private var deliveryEventTask: Task<Void, Never>?
     private struct Workflow: Sendable { let token: UUID; let task: Task<Void, Never> }
@@ -66,6 +67,14 @@ public actor WhimService: WhimClient {
     private var sequence: UInt64 = 0
     private var commandRunning = false
     private var commandWaiters: [CheckedContinuation<Void, Never>] = []
+    private var playbackRequestRevision: UInt64 = 0
+    private var verifiedMedia: [URL: ReadableAudioVersion] = [:]
+    private struct MediaValidation {
+        let id = UUID()
+        let version: ReadableAudioVersion?
+        let task: Task<LocalAudioError?, Never>
+    }
+    private var mediaValidations: [URL: MediaValidation] = [:]
 
     public init(recording: RecordingService, store: any WhimStore, files: any AudioFileManaging,
                 title: TitleService, delivery: DeliveryService,
@@ -132,7 +141,7 @@ public actor WhimService: WhimClient {
 
     public func maintain() async throws {
         try await launch()
-        await beginCommand(); defer { endCommand() }
+        // Retention serializes its own passes. Reset joins the pending pass before erasure.
         try await runRetention()
     }
 
@@ -195,13 +204,26 @@ public actor WhimService: WhimClient {
         let generation = maintenanceGeneration
         let task = Task {
             // Replay old peer mutations before validation; reset was handled during preparation.
-            try await self.peer?.recoverPreparedState()
-            try? await self.synchronizeWatchRecordingPreferences()
+            try await self.recoverPreparedPeerState()
+            if (try? await self.enqueueSavedWatchRecordingPreferences()) == true { try? await self.peer?.flush() }
             let inventory = try await self.recovery.inventory()
             try await self.recovery.scan(inventory)
             try await self.resumeEligibleNotes()
-            for note in try await self.store.listNotes(filter: .all) { try await self.peer?.queueNote(note.id) }
-            try await self.peer?.flush()
+            if let peer = self.peer {
+                let ids = try await self.store.outgoingPeerNoteIDs()
+                for (offset, id) in ids.enumerated() {
+                    try Task.checkCancellation()
+                    if offset > 0, offset.isMultiple(of: 64) { try await peer.flush() }
+                    do { _ = try await peer.enqueueNote(id) }
+                    catch {
+                        // Keep the durable prefix moving even if a later Note cannot be queued.
+                        if !Task.isCancelled { try? await peer.flush() }
+                        throw error
+                    }
+                }
+                try Task.checkCancellation()
+                try await peer.flush()
+            }
         }
         launchTask = task
         do { try await task.value }
@@ -211,14 +233,33 @@ public actor WhimService: WhimClient {
         }
     }
 
+    private func recoverPreparedPeerState() async throws {
+        guard let peer else { return }
+        try Task.checkCancellation()
+        guard !maintenancePaused else { throw CancellationError() }
+        if let preparedPeerRecoveryTask { return try await preparedPeerRecoveryTask.value }
+        let generation = maintenanceGeneration
+        let task = Task { try await peer.recoverPreparedState() }
+        preparedPeerRecoveryTask = task
+        do { try await task.value }
+        catch {
+            if generation == maintenanceGeneration { preparedPeerRecoveryTask = nil }
+            throw error
+        }
+    }
+
     /// Call with the command queue held and new maintenance paused. Join before erasure.
     private func cancelMaintenance() async {
         maintenanceGeneration += 1
         let task = launchTask
+        let peerRecovery = preparedPeerRecoveryTask
         task?.cancel()
+        peerRecovery?.cancel()
         _ = try? await task?.value
+        _ = try? await peerRecovery?.value
         _ = try? await preparationTask?.value
         launchTask = nil
+        preparedPeerRecoveryTask = nil
     }
 
     public func receivePeer(_ event: PeerEvent) async throws {
@@ -227,6 +268,7 @@ public actor WhimService: WhimClient {
         let destructive: Bool
         if case .message(let envelope) = event, case .reset = envelope.payload { destructive = true }
         else { destructive = false }
+        var receivedAudioValidation: ConnectivityMergeService.ReceivedAudioValidation?
         if destructive {
             try await prepareCapture()
             await beginCommand()
@@ -234,25 +276,38 @@ public actor WhimService: WhimClient {
             await cancelMaintenance()
         } else {
             try await launch()
+            if case .file(let url, let metadata) = event, let peer {
+                // Decoding an incoming file does not need to hold the capture queue.
+                receivedAudioValidation = await peer.validateReceivedAudio(at: url, metadata: metadata)
+            }
             await beginCommand()
         }
-        defer { if destructive { maintenancePaused = false; resetInProgress = false }; endCommand() }
+        var holdsCommand = true
+        defer {
+            if destructive { maintenancePaused = false; resetInProgress = false }
+            if holdsCommand { endCommand() }
+        }
         guard let peer else { return }
         let changed: NoteID?
         switch event {
         case .statusChanged: return
         case .activated:
-            try? await synchronizeWatchRecordingPreferences()
+            _ = try? await enqueueSavedWatchRecordingPreferences()
+            holdsCommand = false
+            endCommand()
             try await peer.activated(); publish(.settingsChanged); return
         case .transferFailed(let id):
-            try await peer.retryTransfer(id); return
+            try await peer.requeueFailedTransfer(id)
+            holdsCommand = false
+            endCommand()
+            try await peer.flush(); return
         case .configuration(let envelope, let credentials):
             try await peer.receiveConfiguration(envelope, credentials: credentials)
             try await peer.flush()
             publish(.settingsChanged)
             try await resumeEligibleNotes(); return
         case .file(let url, let metadata):
-            changed = try await peer.receiveFile(at: url, metadata: metadata)
+            changed = try await peer.receiveFile(at: url, metadata: metadata, validation: receivedAudioValidation)
             try await peer.completeReceivedFile(url)
         case .message(let envelope):
             let previousGeneration = try await peer.generation()
@@ -264,7 +319,7 @@ public actor WhimService: WhimClient {
                 // Higher-generation data cannot reach this destructive path.
                 if envelope.generation > previousGeneration {
                     resetInProgress = true
-                    await playback.stop()
+                    await stopPlayback()
                     try await recording.discard()
                     for note in try await store.listNotes(filter: .all) { await quiesce(noteID: note.id) }
                     _ = try? await retentionTask?.value
@@ -280,23 +335,36 @@ public actor WhimService: WhimClient {
                 publish(.notesReset)
             }
         }
-        try await peer.flush()
+        if destructive { try await peer.flush() }
+        let shouldRunRetention = try await publishPeerMerge(changed: changed, event: event)
+        if !destructive {
+            let generation = maintenanceGeneration
+            holdsCommand = false
+            endCommand()
+            try await peer.flush()
+            guard generation == maintenanceGeneration, !maintenancePaused else { return }
+        }
+        if shouldRunRetention { try await runRetention() }
+    }
+
+    private func publishPeerMerge(changed: NoteID?, event: PeerEvent) async throws -> Bool {
         publish(.settingsChanged)
-        guard let id = changed else { try await runRetention(); return }
+        guard let id = changed else { return true }
         guard let note = try await store.note(id: id) else {
-            publish(.noteDeleted, noteID: id.rawValue.uuidString.lowercased()); return
+            publish(.noteDeleted, noteID: id.rawValue.uuidString.lowercased())
+            return false
         }
         publish(.noteChanged, note: .init(note: note))
         if case .message(let envelope) = event {
-            if case .title = envelope.payload { return }
-            if case .receipt = envelope.payload { try await runRetention(); return }
+            if case .title = envelope.payload { return false }
+            if case .receipt = envelope.payload { return true }
         }
         if (note.isDeliveryEligible || (!note.requiresReview && note.titleSource != .transcription)),
            !suppressedNoteIDs.contains(id), workflows[id] == nil,
            manualDeliveries[id] == nil {
             startWorkflow(note)
         }
-        try await runRetention()
+        return true
     }
 
     public func resumeDelivery() async throws {
@@ -306,17 +374,19 @@ public actor WhimService: WhimClient {
 
     private func resumeEligibleNotes(only noteID: NoteID? = nil) async throws {
         guard !resetInProgress else { return }
-        for projection in try await store.listNotes(filter: .all)
-            where (noteID == nil || projection.id == noteID)
-                && !projection.requiresReview && projection.workflowError == nil
-                && (projection.status == .queued || projection.status == .sending) {
-            guard !suppressedNoteIDs.contains(projection.id) else { continue }
-            if workflows[projection.id] != nil {
-                pendingDeliveryWakes.insert(projection.id)
-                continue
-            }
-            guard let note = try await store.note(id: projection.id) else { continue }
-            startWorkflow(note)
+        let candidates: [Note]
+        if let noteID {
+            guard !suppressedNoteIDs.contains(noteID), let note = try await store.note(id: noteID),
+                  note.canResumeAutomaticDelivery else { return }
+            candidates = [note]
+        } else {
+            candidates = try await store.automaticDeliveryNotes()
+        }
+        guard !resetInProgress else { return }
+        for note in candidates where !suppressedNoteIDs.contains(note.id) {
+            try Task.checkCancellation()
+            if workflows[note.id] != nil { pendingDeliveryWakes.insert(note.id) }
+            else { startWorkflow(note) }
         }
     }
 
@@ -330,7 +400,7 @@ public actor WhimService: WhimClient {
         try await prepareCapture(); await beginCommand(); defer { endCommand() }
         let permission = await permissions.status(.microphone)
         guard permission == .granted || permission == .unavailable else { throw WhimServiceError.permissionDenied }
-        await playback.stop()
+        await stopPlayback()
         let autoStop = source == .appleWatch ? (try? await preferences.load().watchRecording) ?? .default : nil
         let projection = RecordingProjection(try await recording.start(source: source, autoStop: autoStop))
         publish(.recordingStarted, recording: projection)
@@ -343,8 +413,15 @@ public actor WhimService: WhimClient {
     }
 
     public func stopRecording() async throws -> NoteProjection? {
+        try await stopRecording(sessionID: nil)
+    }
+
+    public func stopRecording(sessionID: RecordingSessionID?) async throws -> NoteProjection? {
         try await prepareCapture(); await beginCommand(); defer { endCommand() }
-        guard let finalized = try await recording.stop() else { return nil }
+        let note: Note?
+        if let sessionID { note = try await recording.stop(sessionID: sessionID) }
+        else { note = try await recording.stop() }
+        guard let finalized = note else { return nil }
         handleFinalized(finalized)
         return NoteProjection(note: finalized)
     }
@@ -359,21 +436,21 @@ public actor WhimService: WhimClient {
         return try await store.listNotes(filter: filter)
     }
 
+    public func recentNotes(limit: Int) async throws -> [NoteProjection] {
+        try await prepareCapture()
+        return try await store.recentNotes(limit: limit)
+    }
+
     public func note(id: NoteID) async throws -> NoteDetailProjection? {
         try await prepareCapture()
-        guard let note = try await store.note(id: id) else { return nil }
-        let attempts = try await store.deliveryAttempts(noteID: id)
-        return NoteDetailProjection(note: note, hasLocalAudio: files.audioError(at: note.audioURL) == nil, deliveryAttempts: attempts)
+        guard let (note, attempts) = try await store.noteWithDeliveryAttempts(id: id) else { return nil }
+        let hasLocalAudio = await hasPlayableAudio(note)
+        return NoteDetailProjection(note: note, hasLocalAudio: hasLocalAudio, deliveryAttempts: attempts)
     }
 
     public func webhookErrors() async throws -> [WebhookErrorProjection] {
         try await prepareCapture()
-        var errors = try await store.configurationTestErrors()
-        for summary in try await store.listNotes(filter: .all) {
-            guard let note = try await store.note(id: summary.id) else { continue }
-            errors += note.delivery.failedAttempts.map { WebhookErrorProjection(note: note, failure: $0) }
-        }
-        return errors.sorted { $0.failedAt > $1.failedAt }
+        return try await store.webhookErrors().sorted { $0.failedAt > $1.failedAt }
     }
 
     public func retry(noteID: NoteID) async throws {
@@ -384,9 +461,10 @@ public actor WhimService: WhimClient {
 
     private func retryPendingAudio(_ noteID: NoteID) async throws -> Bool {
         await beginCommand(); defer { endCommand() }
-        guard let peer, try await store.note(id: noteID)?.audioSynchronization != nil else { return false }
-        try await peer.retryAudio(noteID)
+        guard let peer, let previous = try await store.note(id: noteID)?.audioSynchronization else { return false }
+        let queued = try await peer.enqueueAudioRetry(noteID, replacing: previous)
         try await publishCurrent(noteID)
+        if queued { Task { try? await peer.flush() } }
         return true
     }
 
@@ -403,10 +481,19 @@ public actor WhimService: WhimClient {
     /// Register under the command lock, then await HTTP outside it. Capture commands
     /// stay responsive and destructive commands can cancel and join this work.
     private func runManualDelivery(noteID: NoteID, recovered: Bool) async throws {
-        try await launch()
+        if recovered {
+            // A recovered recording may still need to be indexed before Send.
+            try await launch()
+        } else {
+            try await prepareCapture()
+        }
+        let generation = maintenanceGeneration
+        if !recovered { try await recoverPreparedPeerState() }
         await beginCommand()
         let operation: ManualDelivery
         do {
+            try Task.checkCancellation()
+            guard generation == maintenanceGeneration else { throw CancellationError() }
             if let existing = manualDeliveries[noteID] {
                 operation = existing
             } else {
@@ -453,15 +540,16 @@ public actor WhimService: WhimClient {
         await quiesce(noteID: noteID)
         try await store.delete(noteID: noteID)
         if existing != nil { try files.delete(noteID: noteID) }
-        try await peer?.queueDeletion(noteID)
+        try await peer?.enqueueDeletion(noteID)
         publish(.noteDeleted, noteID: noteID.rawValue.uuidString.lowercased())
+        if let peer { Task { try? await peer.flush() } }
         try await runRetention()
     }
 
     public func updateWebhook(_ input: WebhookConfigurationInput) async throws -> ConfigurationUpdateResult {
         try await launch(); await beginCommand(); defer { endCommand() }
-        let counts: ConfigurationSaveCounts
-        do { counts = try await configuration.save(input) }
+        let saved: (counts: ConfigurationSaveCounts, awaitingSetup: Set<NoteID>)
+        do { saved = try await configuration.saveTrackingSetupChanges(input) }
         catch let error as WebhookConfigurationSaveError {
             if case .invalid(let errors) = error {
                 throw WhimServiceError.invalidConfiguration(field: Self.field(errors.first?.field))
@@ -471,11 +559,11 @@ public actor WhimService: WhimClient {
         guard let revision = try await store.latestConfigurationRevision() else {
             throw WhimServiceError.setupRequired("The saved webhook revision is unavailable.")
         }
-        for projection in try await store.listNotes(filter: .all) { publish(.noteChanged, note: projection) }
+        try await publishConfiguredNotes(saved.awaitingSetup)
         try await peer?.flush()
         try await runRetention()
-        return ConfigurationUpdateResult(revisionID: revision.id, failedCount: counts.failed,
-            setupRequiredCount: counts.awaitingSetup)
+        return ConfigurationUpdateResult(revisionID: revision.id, failedCount: saved.counts.failed,
+            setupRequiredCount: saved.counts.awaitingSetup)
     }
 
     public func testWebhook() async throws -> ConfigurationTestResult {
@@ -488,32 +576,43 @@ public actor WhimService: WhimClient {
             try await store.saveConfigurationTestError(.init(testID: UUID().uuidString.lowercased(),
                 failedAt: clock.now, destination: revision.endpoint, statusCode: result.statusCode,
                 message: result.failureMessage ?? "Test failed. Check the webhook configuration."))
+            publish(.webhookErrorsChanged)
         }
         return result
     }
 
     public func updatePreferences(_ input: PreferenceInput) async throws {
         try input.watchRecording.validate()
-        try await launch(); await beginCommand(); defer { endCommand() }
-        let saved = try await preferences.load()
-        var revision = saved.watchRecordingRevision
-        if device == .iphone, input.watchRecording != saved.watchRecording {
-            let next = revision.addingReportingOverflow(1)
-            guard !next.overflow else { throw WhimServiceError.setupRequired("Watch settings revision is exhausted.") }
-            revision = next.partialValue
+        try await prepareCapture()
+        let syncPeer: ConnectivityMergeService?
+        do {
+            await beginCommand()
+            defer { endCommand() }
+            let saved = try await preferences.load()
+            var revision = saved.watchRecordingRevision
+            if device == .iphone, input.watchRecording != saved.watchRecording {
+                let next = revision.addingReportingOverflow(1)
+                guard !next.overflow else { throw WhimServiceError.setupRequired("Watch settings revision is exhausted.") }
+                revision = next.partialValue
+            }
+            try await preferences.save(input.replacingWatchRecording(input.watchRecording, revision: revision))
+            // Launch and activation repair an interrupted enqueue from the locally saved preferences.
+            if device == .iphone, let peer, peer.managesPreferences,
+               (try? await peer.enqueueWatchRecordingPreferences(.init(revision: revision, preferences: input.watchRecording))) == true {
+                syncPeer = peer
+            } else { syncPeer = nil }
+            publish(.settingsChanged)
         }
-        try await preferences.save(input.replacingWatchRecording(input.watchRecording, revision: revision))
-        // Saving is local. The persisted record repairs an interrupted enqueue on launch/activation.
-        try? await synchronizeWatchRecordingPreferences()
-        publish(.settingsChanged)
+        if let syncPeer { Task { try? await syncPeer.flush() } }
         try await runRetention()
     }
 
-    private func synchronizeWatchRecordingPreferences() async throws {
-        guard device == .iphone, let peer, peer.managesPreferences else { return }
+    private func enqueueSavedWatchRecordingPreferences() async throws -> Bool {
+        guard device == .iphone, let peer, peer.managesPreferences else { return false }
+        let generation = try await peer.generation()
         let input = try await preferences.load()
-        try await peer.queueWatchRecordingPreferences(.init(revision: input.watchRecordingRevision,
-            preferences: input.watchRecording))
+        return try await peer.enqueueWatchRecordingPreferences(.init(revision: input.watchRecordingRevision,
+            preferences: input.watchRecording), expectedGeneration: generation)
     }
 
     public func settings() async throws -> SettingsProjection {
@@ -551,46 +650,169 @@ public actor WhimService: WhimClient {
 
     public func waveform(noteID: NoteID) async throws -> AudioWaveform {
         try await prepareCapture()
-        guard let note = try await store.note(id: noteID), note.localError == nil,
-              files.audioError(at: note.audioURL) == nil else { return .unavailable }
-        do {
-            let samples = try await waveformAdapter.waveform(at: note.audioURL)
+        guard let audio = try await store.localAudioState(noteID: noteID), !audio.expired else { return .unavailable }
+        let url = audio.url
+        let version = ReadableAudioVersion.read(at: url)
+        let algorithm = waveformAdapter.persistenceVersion
+        if let version, let algorithm, let cached = await cachedWaveform(noteID: noteID, version: version, algorithm: algorithm),
+           ReadableAudioVersion.read(at: url) == version {
             try Task.checkCancellation()
-            guard let current = try await store.note(id: noteID), current.localError == nil,
-                  current.audioURL == note.audioURL, files.audioError(at: current.audioURL) == nil else {
+            rememberVerifiedMedia(at: url, version: version)
+            return .samples(cached.samples)
+        }
+        let decodedVersion: ReadableAudioVersion?
+        if waveformAdapter is AVAudioWaveformAdapter {
+            // This adapter checks every frame and caches only an unchanged file version.
+            guard let version else { return .unavailable }
+            decodedVersion = version
+        } else {
+            guard await mediaAudioError(at: url, version: version, storedValidation: audio.verifiedVersion) == nil else {
                 return .unavailable
+            }
+            decodedVersion = nil
+        }
+        do {
+            try Task.checkCancellation()
+            let samples = try await waveformAdapter.waveform(at: url)
+            try Task.checkCancellation()
+            guard let current = try await store.localAudioState(noteID: noteID), current.url == url, !current.expired else {
+                return .unavailable
+            }
+            if let decodedVersion {
+                guard ReadableAudioVersion.read(at: url) == decodedVersion else { return .unavailable }
+                rememberVerifiedMedia(at: url, version: decodedVersion)
+            } else if await mediaAudioError(at: url, version: ReadableAudioVersion.read(at: url),
+                                            storedValidation: current.verifiedVersion) != nil { return .unavailable }
+            if let version, let algorithm {
+                let cached = StoredAudioWaveform(algorithm: algorithm, audioVersion: version, samples: samples)
+                guard ReadableAudioVersion.read(at: url) == version else { return .unavailable }
+                if cached.isValid, let encoded = try? JSONEncoder().encode(cached) {
+                    try? await store.recordCachedAudioWaveform(encoded, noteID: noteID)
+                    try Task.checkCancellation()
+                    guard ReadableAudioVersion.read(at: url) == version else { return .unavailable }
+                }
             }
             return .samples(samples)
         } catch is CancellationError { throw CancellationError() }
         catch { return .unavailable }
     }
 
-    public func playNote(_ id: NoteID) async throws -> PlaybackProjection {
-        try await prepareCapture(); await beginCommand(); defer { endCommand() }
-        guard await recording.snapshot() == nil else { throw WhimServiceError.recordingActive }
-        guard let note = try await store.note(id: id), note.localError == nil,
-              files.audioError(at: note.audioURL) == nil else { throw WhimServiceError.audioUnavailable }
-        return try await playback.play(noteID: id, url: note.audioURL)
+    private func cachedWaveform(noteID: NoteID, version: ReadableAudioVersion, algorithm: String) async -> StoredAudioWaveform? {
+        guard let data = try? await store.cachedAudioWaveform(noteID: noteID),
+              let cached = try? JSONDecoder().decode(StoredAudioWaveform.self, from: data),
+              cached.algorithm == algorithm, cached.audioVersion == version, cached.isValid else { return nil }
+        return cached
     }
-    public func stopPlayback() async { await playback.stop() }
+
+    public func playNote(_ id: NoteID) async throws -> PlaybackProjection {
+        try await prepareCapture()
+        await beginCommand()
+        var holdsCommand = true
+        defer { if holdsCommand { endCommand() } }
+        try Task.checkCancellation()
+        playbackRequestRevision &+= 1
+        let revision = playbackRequestRevision
+        guard await recording.snapshot() == nil else { throw WhimServiceError.recordingActive }
+        guard let audio = try await store.localAudioState(noteID: id), !audio.expired else { throw WhimServiceError.audioUnavailable }
+        let url = audio.url
+        let version = ReadableAudioVersion.read(at: url)
+        if version == nil || verifiedMedia[url] != version {
+            // Only admit playback after decoding. Capture can proceed while the file is checked.
+            holdsCommand = false
+            endCommand()
+            guard await mediaAudioError(at: url, version: version, storedValidation: audio.verifiedVersion, noteID: id) == nil else {
+                throw WhimServiceError.audioUnavailable
+            }
+            await beginCommand()
+            holdsCommand = true
+            guard await recording.snapshot() == nil else { throw WhimServiceError.recordingActive }
+            guard revision == playbackRequestRevision else { throw CancellationError() }
+            guard let current = try await store.localAudioState(noteID: id), !current.expired, current.url == url,
+                  ReadableAudioVersion.read(at: url) == version else { throw WhimServiceError.audioUnavailable }
+        }
+        try Task.checkCancellation()
+        guard revision == playbackRequestRevision else { throw CancellationError() }
+        return try await playback.play(noteID: id, url: url)
+    }
+
+    private func hasPlayableAudio(_ note: Note) async -> Bool {
+        guard note.allowsLocalPlayback else { return false }
+        let url = note.audioURL
+        let version = ReadableAudioVersion.read(at: url)
+        if let version, verifiedMedia[url] == version { return true }
+        let audio = try? await store.localAudioState(noteID: note.id)
+        if let audio, audio.expired || audio.url != url { return false }
+        return await mediaAudioError(at: url, version: version, storedValidation: audio?.verifiedVersion, noteID: note.id) == nil
+    }
+
+    private func mediaAudioError(at url: URL, version: ReadableAudioVersion?, storedValidation: Data?,
+                                 noteID: NoteID? = nil) async -> LocalAudioError? {
+        if let version, verifiedMedia[url] == version || version.matchesStoredValidation(storedValidation),
+           ReadableAudioVersion.read(at: url) == version {
+            rememberVerifiedMedia(at: url, version: version)
+            return nil
+        }
+        // A saved waveform also proves that this exact file version was decoded.
+        if let version, let noteID, let algorithm = waveformAdapter.persistenceVersion,
+           await cachedWaveform(noteID: noteID, version: version, algorithm: algorithm) != nil,
+           ReadableAudioVersion.read(at: url) == version {
+            rememberVerifiedMedia(at: url, version: version)
+            return nil
+        }
+        verifiedMedia.removeValue(forKey: url)
+
+        let validation: MediaValidation
+        if let version, let pending = mediaValidations[url], pending.version == version {
+            validation = pending
+        } else {
+            let task = Task.detached(priority: .userInitiated) { [files] in files.audioError(at: url) }
+            validation = MediaValidation(version: version, task: task)
+            mediaValidations[url] = validation
+        }
+        let error = await validation.task.value
+        if mediaValidations[url]?.id == validation.id { mediaValidations.removeValue(forKey: url) }
+        guard ReadableAudioVersion.read(at: url) == version else { return .unreadable }
+        if error == nil, let version { rememberVerifiedMedia(at: url, version: version) }
+        return error
+    }
+
+    private func rememberVerifiedMedia(at url: URL, version: ReadableAudioVersion) {
+        guard verifiedMedia[url] != version else { return }
+        if verifiedMedia.count >= 64, let key = verifiedMedia.keys.first { verifiedMedia.removeValue(forKey: key) }
+        verifiedMedia[url] = version
+    }
+
+    public func stopPlayback() async {
+        playbackRequestRevision &+= 1
+        await playback.stop()
+    }
     public func playbackSnapshot() async -> PlaybackProjection? { await playback.snapshot() }
 
     public func patchWebhook(_ patch: WebhookPatch) async throws -> ConfigurationUpdateResult {
-        try await launch(); await beginCommand(); defer { endCommand() }
+        try await prepareCapture(); await beginCommand(); defer { endCommand() }
         var existing: StoredWebhookCredentials?
         if let revision = try await store.latestConfigurationRevision() {
             existing = try await credentials.credentials(for: revision.id)
         }
-        let counts: ConfigurationSaveCounts
-        do { counts = try await configuration.save(patch.applying(to: existing)) }
+        let saved: (counts: ConfigurationSaveCounts, awaitingSetup: Set<NoteID>)
+        do { saved = try await configuration.saveTrackingSetupChanges(patch.applying(to: existing)) }
         catch let error as WebhookConfigurationSaveError {
             if case .invalid(let errors) = error { throw WhimServiceError.invalidConfiguration(field: Self.field(errors.first?.field)) }
             throw error
         }
         guard let revision = try await store.latestConfigurationRevision() else { throw WhimServiceError.setupRequired("Configuration unavailable.") }
-        for projection in try await store.listNotes(filter: .all) { publish(.noteChanged, note: projection) }
-        try await peer?.flush()
-        return .init(revisionID: revision.id, failedCount: counts.failed, setupRequiredCount: counts.awaitingSetup)
+        try await publishConfiguredNotes(saved.awaitingSetup)
+        publish(.settingsChanged)
+        // Watch activation can retry publication from the locally saved revision.
+        if let peer { Task { try? await peer.flush() } }
+        return .init(revisionID: revision.id, failedCount: saved.counts.failed, setupRequiredCount: saved.counts.awaitingSetup)
+    }
+
+    private func publishConfiguredNotes(_ awaitingSetup: Set<NoteID>) async throws {
+        guard !awaitingSetup.isEmpty else { return }
+        for projection in try await store.unsentNoteProjections() where awaitingSetup.contains(projection.id) {
+            publish(.noteChanged, note: projection)
+        }
     }
 
     public func reset() async throws {
@@ -599,7 +821,7 @@ public actor WhimService: WhimClient {
         defer { maintenancePaused = false; endCommand() }
         resetInProgress = true
         await cancelMaintenance()
-        await playback.stop()
+        await stopPlayback()
         defer { resetInProgress = false }
         try await recording.discard()
         let notes = try await store.listNotes(filter: .all)
@@ -672,8 +894,8 @@ public actor WhimService: WhimClient {
         let delivery = delivery
         let peer = peer
         let task = Task { [weak self] in
-            // Persist the background handoff before starting either local step.
-            try? await peer?.queueNote(note.id)
+            // Persist the handoff before either local step. Sending it can overlap both.
+            let queued = (try? await peer?.enqueueNote(note.id)) == true
             let titleStep = Task { [weak self] in
                 _ = await title.complete(note)
                 await self?.workerUpdated(noteID: note.id, token: token)
@@ -688,6 +910,7 @@ public actor WhimService: WhimClient {
                 await self?.workerUpdated(noteID: note.id, token: token)
             }
             await withTaskCancellationHandler {
+                if queued { try? await peer?.flush() }
                 await titleStep.value
                 await deliveryStep.value
             } onCancel: {
@@ -702,9 +925,10 @@ public actor WhimService: WhimClient {
     private func workerUpdated(noteID: NoteID, token: UUID?) async {
         guard !resetInProgress, !suppressedNoteIDs.contains(noteID) else { return }
         if let token, workflows[noteID]?.token != token { return }
+        try? await publishCurrent(noteID)
+        guard !Task.isCancelled, !resetInProgress, !suppressedNoteIDs.contains(noteID) else { return }
         try? await peer?.queueNote(noteID)
         try? await runRetention()
-        try? await publishCurrent(noteID)
     }
 
     private func runRetention() async throws {
@@ -882,7 +1106,7 @@ public enum WhimProductionComposition {
         #endif
         #if canImport(ActivityKit) && os(iOS)
         let activity = LiveActivityAdapter(system: ActivityKitRecordingSystem())
-        await activity.reconcile(activeSessionID: nil)
+        await activity.beginStartupCleanup()
         let recording = RecordingService(recorder: recorder, store: store, files: files, activity: activity)
         #else
         let recording = RecordingService(recorder: recorder, store: store, files: files)

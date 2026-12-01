@@ -454,6 +454,36 @@ final class ConnectivityMergeTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty, "A valid durable copy releases both original and repair transfers")
     }
 
+    func testIncomingValidationIsDiscardedWhenTheFileIsReplacedBeforeImport() async throws {
+        let h = try SyncHarness()
+        defer { h.remove() }
+        let transport = SyncTransport()
+        transport.active = true
+        let merge = try h.merge(transport: transport)
+        let id = NoteID()
+        let envelope = ConnectivityEnvelope(payload: .noteMetadata(.init(id: id, recordingSessionID: .init(),
+            title: "Watch Note", titleSource: .timestamp, createdAt: Date(), duration: 1, source: .appleWatch,
+            captureOutcome: .completed, requiresReview: false)))
+        _ = try await merge.apply(envelope)
+        let incoming = h.root.appendingPathComponent("incoming.m4a")
+        try FileManager.default.copyItem(at: h.fixture, to: incoming)
+        let checked = await merge.validateReceivedAudio(at: incoming, metadata: envelope)
+        let validation = try XCTUnwrap(checked)
+        XCTAssertNil(validation.error)
+
+        let attributes = try incoming.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        try Data(repeating: 0, count: XCTUnwrap(attributes.fileSize)).write(to: incoming, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: XCTUnwrap(attributes.contentModificationDate)],
+                                              ofItemAtPath: incoming.path)
+
+        _ = try await merge.receiveFile(at: incoming, metadata: envelope, validation: validation)
+        try await merge.flush()
+        XCTAssertFalse(transport.sent.contains { $0.payload == .acknowledgement(.audio(id)) })
+        let note = try await h.store.note(id: id)
+        XCTAssertNotNil(note?.audioSynchronization)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: h.files.audioURL(for: id).path))
+    }
+
     func testThreeCorruptTransfersFailSynchronizationWithoutRegressingWatchReceipt() async throws {
         let h = try SyncHarness(); defer { h.remove() }
         let transport = SyncTransport(); transport.active = true
@@ -527,6 +557,49 @@ final class ConnectivityMergeTests: XCTestCase {
         XCTAssertEqual(repairedNote?.delivery.status, .sent)
     }
 
+    func testAudioRepairRecoveryIgnoresUnrelatedHistoryRows() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let metadata = NoteTransfer(id: .init(), recordingSessionID: .init(), title: "Watch audio to repair",
+            titleSource: .timestamp, createdAt: Date(), duration: 1, source: .appleWatch,
+            captureOutcome: .completed, requiresReview: false)
+        let archived = NoteTransfer(id: .init(), recordingSessionID: .init(), title: "Archived Note",
+            titleSource: .timestamp, createdAt: Date(), duration: 1, source: .iphone,
+            captureOutcome: .completed, requiresReview: false)
+        _ = try await h.store.saveFinalized(archived.finalized(audioURL: h.files.audioURL(for: archived.id)))
+        let invalidFile = h.root.appendingPathComponent("invalid.m4a")
+        try Data("Invalid audio".utf8).write(to: invalidFile)
+        _ = try await h.merge().receiveFile(at: invalidFile, metadata: .init(payload: .noteMetadata(metadata)))
+        let pending = try await h.store.note(id: metadata.id)
+        let requestID = try XCTUnwrap(pending?.audioSynchronization?.requestID)
+
+        let databaseURL = h.root.appendingPathComponent("whim.sqlite")
+        let db = try DatabaseQueue(path: databaseURL.path)
+        try await db.write { db in
+            try db.execute(sql: "DELETE FROM peer_outbox")
+            try db.execute(sql: "UPDATE notes SET metadata = ? WHERE id = ?",
+                arguments: [Data("Invalid unrelated Note metadata".utf8), archived.id.rawValue.uuidString])
+            try db.execute(sql: "DROP INDEX IF EXISTS notes_pending_audio_sync")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v10-pending-audio-sync-index'")
+        }
+
+        let reopened = try SQLiteWhimStore.open(at: databaseURL)
+        let transport = SyncTransport(); transport.active = true
+        let peer = try ConnectivityMergeService(store: reopened, files: h.files, databaseURL: databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, transport: transport)
+        try await peer.recoverPreparedState()
+        try await peer.flush()
+        XCTAssertEqual(transport.audioRequests, [AudioTransferRequest(noteID: metadata.id, requestID: requestID)])
+        let repaired = try await reopened.note(id: metadata.id)
+        XCTAssertEqual(repaired?.audioSynchronization, pending?.audioSynchronization)
+
+        let upgraded = try DatabaseQueue(path: databaseURL.path)
+        let plan: [String] = try await upgraded.read { db in
+            try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN SELECT id FROM notes WHERE audio_synchronization IS NOT NULL ORDER BY created_at DESC, id ASC")
+                .map { $0["detail"] as String }
+        }
+        XCTAssertTrue(plan.contains { $0.contains("USING INDEX notes_pending_audio_sync") }, plan.joined(separator: "\n"))
+    }
+
     func testCorruptPendingAudioRequestsRepairWithoutConsumingRetriesOnRecovery() async throws {
         let h = try SyncHarness(); defer { h.remove() }
         let metadata = NoteTransfer(id: NoteID(), recordingSessionID: RecordingSessionID(), title: "Interrupted transfer",
@@ -569,6 +642,58 @@ final class ConnectivityMergeTests: XCTestCase {
         try await h.merge().recover()
         let afterRestart = try await h.store.listNotes(filter: .all)
         XCTAssertEqual(afterRestart, notes)
+    }
+
+    func testFlushReusesPublishedConfigurationUntilReactivation() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let credentials = SyncCredentials()
+        let configuration = WebhookConfigurationService(store: h.store, credentials: credentials)
+        _ = try await configuration.save(.init(endpoint: "https://example.com/whim"))
+        let transport = SyncTransport(); transport.active = true
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.root.appendingPathComponent("whim.sqlite"),
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+
+        try await peer.flush()
+        try await peer.flush()
+        try await peer.flush()
+        let routineReads = await credentials.readCount
+        XCTAssertEqual(routineReads, 1)
+        XCTAssertEqual(transport.contexts.count, 1)
+
+        try await peer.activated()
+        let activationReads = await credentials.readCount
+        XCTAssertEqual(activationReads, 2)
+        XCTAssertEqual(transport.contexts.count, 2)
+    }
+
+    func testSlowCredentialReadCannotReplaceANewerConfigurationContext() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let credentials = SyncCredentials()
+        let configuration = WebhookConfigurationService(store: h.store, credentials: credentials)
+        let time = Date(timeIntervalSince1970: 1_000)
+        _ = try await configuration.save(.init(endpoint: "https://example.com/old"), now: time)
+        let old = try await h.store.latestConfigurationRevision()
+        let oldID = try XCTUnwrap(old?.id)
+        let transport = SyncTransport(); transport.active = true
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.root.appendingPathComponent("whim.sqlite"),
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+        let entered = expectation(description: "The old revision's credential lookup is pending")
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        await credentials.suspendRead(of: oldID, entered: entered, gate: gate.stream)
+        let olderFlush = Task { try await peer.flush() }
+        await fulfillment(of: [entered], timeout: 1)
+
+        _ = try await configuration.save(.init(endpoint: "https://example.com/new"), now: time.addingTimeInterval(1))
+        try await peer.flush()
+        gate.continuation.finish()
+        try await olderFlush.value
+
+        let paths = transport.contexts.compactMap { envelope -> String? in
+            if case .configuration(let revision) = envelope.payload { return revision.endpoint.path }
+            return nil
+        }
+        XCTAssertEqual(paths, ["/new"])
     }
 
     func testActivatedSessionWithoutCompanionDefersSyncUntilCompanionIsAvailable() async throws {
@@ -662,6 +787,47 @@ final class ConnectivityMergeTests: XCTestCase {
         XCTAssertTrue(transport.sent.contains { $0.payload == .deletion(id) }, "Durable tombstone reconstructs interrupted outgoing deletion")
     }
 
+    func testNoteOutboxRollsBackTogetherAndRetriesInOrder() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let time = Date(timeIntervalSince1970: 1_000)
+        let metadata = NoteTransfer(id: .init(), recordingSessionID: .init(), title: "Local Note",
+            titleSource: .timestamp, createdAt: time, duration: 1, source: .iphone,
+            captureOutcome: .completed, requiresReview: false)
+        _ = try await h.store.saveFinalized(metadata.finalized(audioURL: h.files.audioURL(for: metadata.id)))
+        let revision = ConfigurationRevision(id: .init(), changedAt: time,
+            endpoint: .init(scheme: "https", host: "example.com", path: "/whim"))
+        try await h.store.saveConfigurationRevision(revision)
+        let attempt = Attempt(noteID: metadata.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: revision.endpoint, startedAt: time)
+        _ = try await h.store.apply(.attemptStarted(attempt), to: metadata.id)
+        let receipt = Receipt(attemptID: attempt.id, noteID: metadata.id, receivedAt: time, statusCode: 204)
+        _ = try await h.store.apply(.receipt(receipt), to: metadata.id)
+
+        let transport = SyncTransport(); transport.active = true
+        let peer = try h.merge(transport: transport)
+        let db = try DatabaseQueue(path: h.root.appendingPathComponent("whim.sqlite").path)
+        try await db.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER fail_note_receipt BEFORE INSERT ON peer_outbox
+                WHEN (SELECT COUNT(*) FROM peer_outbox) = 2
+                BEGIN SELECT RAISE(FAIL, 'receipt append failed'); END
+                """)
+        }
+        do {
+            try await peer.queueNote(metadata.id)
+            XCTFail("Expected the Receipt append to fail")
+        } catch let error as DatabaseError {
+            XCTAssertEqual(error.message, "receipt append failed")
+        }
+        let pendingRows = try await db.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM peer_outbox") }
+        XCTAssertEqual(pendingRows, 0, "The Note and Attempt must roll back with the Receipt")
+        XCTAssertTrue(transport.sent.isEmpty)
+
+        try await db.write { db in try db.execute(sql: "DROP TRIGGER fail_note_receipt") }
+        try await peer.queueNote(metadata.id)
+        XCTAssertEqual(transport.sent.map(\.payload), [.noteMetadata(metadata), .attempt(.started(attempt)), .receipt(receipt)])
+    }
+
     func testResetRequestAndGenerationRollBackTogetherWhenOutboxWriteFails() async throws {
         let h = try SyncHarness(); defer { h.remove() }
         let merge = try h.merge()
@@ -702,6 +868,141 @@ final class ConnectivityMergeTests: XCTestCase {
         let complete = try await merge.status()
         XCTAssertEqual(complete.resetState, "synchronized")
         XCTAssertNotNil(complete.lastSynchronizedAt)
+    }
+
+    func testFlushFindsPendingMessagesAndUpdatesTheirIDsInLegacyOutbox() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let databasePath = h.root.appendingPathComponent("whim.sqlite").path
+        let db = try DatabaseQueue(path: databasePath)
+        let pending = [ConnectivityEnvelope(payload: .deletion(NoteID())), ConnectivityEnvelope(payload: .deletion(NoteID()))]
+        try await db.write { db in
+            try db.execute(sql: "CREATE TABLE peer_outbox (key TEXT PRIMARY KEY, id TEXT NOT NULL, envelope BLOB NOT NULL, file TEXT, submitted INTEGER NOT NULL DEFAULT 0)")
+            try db.execute(sql: """
+                WITH RECURSIVE history(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM history WHERE id < 4096)
+                INSERT INTO peer_outbox (key, id, envelope, submitted)
+                SELECT 'legacy-' || id, 'legacy-' || id, x'00', 2 FROM history
+                """)
+            for envelope in pending {
+                try db.execute(sql: "INSERT INTO peer_outbox (key, id, envelope) VALUES (?, ?, ?)",
+                    arguments: [envelope.messageID.uuidString, envelope.messageID.uuidString, try envelope.encoded()])
+            }
+        }
+
+        let transport = SyncTransport(); transport.active = true
+        let merge = try h.merge(transport: transport)
+        try await merge.flush()
+        try await merge.flush()
+        XCTAssertEqual(transport.sent, pending, "Only pending messages are submitted, once and in queue order")
+
+        // Inspect the upgraded schema on a fresh SQLite connection.
+        let upgraded = try DatabaseQueue(path: databasePath)
+        let plans: [String] = try await upgraded.read { db in
+            let queries = ["SELECT envelope, file FROM peer_outbox WHERE submitted = 0 ORDER BY rowid",
+                "UPDATE peer_outbox SET submitted = 1 WHERE id = 'message'",
+                "SELECT envelope, file FROM peer_outbox WHERE id = 'message'"]
+            return try queries.map { query in
+                try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + query).map { $0["detail"] as String }.joined(separator: "\n")
+            }
+        }
+        for plan in plans {
+            XCTAssertTrue(plan.contains("SEARCH peer_outbox USING INDEX"), plan)
+            XCTAssertFalse(plan.contains("USE TEMP B-TREE"), plan)
+        }
+    }
+
+    func testMergingReceiptReadsOnlyItsNotesInboxAndAcceptsAnOlderWriter() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let databaseURL = h.root.appendingPathComponent("whim.sqlite")
+        let inbox = try ConnectivityInbox(databaseURL: databaseURL)
+        let unrelated = ConnectivityEnvelope(payload: .deletion(NoteID()))
+        try inbox.capture(unrelated.encoded())
+        let metadata = NoteTransfer(id: .init(), recordingSessionID: .init(), title: "Older writer",
+            titleSource: .timestamp, createdAt: Date(), duration: 1, source: .appleWatch,
+            captureOutcome: .completed, requiresReview: false)
+        let legacy = ConnectivityEnvelope(payload: .noteMetadata(metadata))
+        let db = try DatabaseQueue(path: databaseURL.path)
+        try await db.write { db in
+            try db.execute(sql: "UPDATE peer_inbox SET envelope = ? WHERE id = ?",
+                arguments: [Data("Invalid unrelated payload".utf8), unrelated.messageID.uuidString])
+            try db.execute(sql: "INSERT INTO peer_inbox (id, envelope, is_reset) VALUES (?, ?, 0)",
+                arguments: [legacy.messageID.uuidString, try legacy.encoded()])
+        }
+
+        let merge = try h.merge()
+        let receipt = Receipt(attemptID: .init(), noteID: metadata.id, receivedAt: Date(), statusCode: 204)
+        let merged = try await merge.apply(.init(payload: .receipt(receipt)))
+        let note = try await h.store.note(id: metadata.id)
+        XCTAssertEqual(merged, metadata.id)
+        XCTAssertEqual(note?.delivery.receipt, receipt)
+        do {
+            try await merge.recoverPreparedState()
+            XCTFail("Full replay must still validate unrelated payloads")
+        } catch is DecodingError {}
+
+        try await db.write { db in
+            try db.execute(sql: "DELETE FROM peer_inbox WHERE id = ?", arguments: [unrelated.messageID.uuidString])
+        }
+        try await merge.recoverPreparedState()
+        let classified = try await db.read { db in
+            try String.fetchOne(db, sql: "SELECT note_id FROM peer_inbox WHERE id = ?", arguments: [legacy.messageID.uuidString])
+        }
+        XCTAssertEqual(classified, metadata.id.rawValue.uuidString)
+    }
+
+    func testCaptureResetCheckDoesNotDecodeAnOrdinaryInboxEntry() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let databaseURL = h.root.appendingPathComponent("whim.sqlite")
+        let ordinary = ConnectivityEnvelope(payload: .acknowledgement(.durable(UUID())))
+        try ConnectivityInbox(databaseURL: databaseURL).capture(ordinary.encoded())
+        let db = try DatabaseQueue(path: databaseURL.path)
+        try await db.write { db in
+            try db.execute(sql: "UPDATE peer_inbox SET envelope = ? WHERE id = ?",
+                arguments: [Data("Invalid ordinary payload".utf8), ordinary.messageID.uuidString])
+        }
+
+        let service = try h.merge()
+        let resetRecovered = try await service.recoverReset()
+        XCTAssertFalse(resetRecovered)
+        do {
+            try await service.recoverPreparedState()
+            XCTFail("Ordinary replay must still validate its payloads")
+        } catch is DecodingError {}
+    }
+
+    func testCaptureResetCheckRecoversNewestResetFromLegacyInbox() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let db = try DatabaseQueue(path: h.root.appendingPathComponent("whim.sqlite").path)
+        let generations = [1, 3].map { ResetGeneration(counter: $0, origin: UUID()) }
+        let envelopes = generations.map { ConnectivityEnvelope(generation: $0, payload: .reset) }
+        let noteID = NoteID()
+        _ = try await h.store.saveFinalized(.init(id: noteID, recordingSessionID: RecordingSessionID(),
+            title: "Note before reset", titleSource: .timestamp, createdAt: Date(), duration: 2,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: h.files.audioURL(for: noteID)))
+        try await db.write { db in
+            try db.execute(sql: "CREATE TABLE peer_inbox (id TEXT PRIMARY KEY, envelope BLOB NOT NULL)")
+            for envelope in envelopes {
+                try db.execute(sql: "INSERT INTO peer_inbox (id, envelope) VALUES (?, ?)",
+                    arguments: [envelope.messageID.uuidString, try envelope.encoded()])
+            }
+        }
+
+        let service = try h.merge()
+        let resetRecovered = try await service.recoverReset()
+        let generation = try await service.generation()
+        let note = try await h.store.note(id: noteID)
+        XCTAssertTrue(resetRecovered)
+        XCTAssertEqual(generation, generations.last)
+        XCTAssertNil(note)
+
+        let later = ConnectivityEnvelope(generation: .init(counter: 4, origin: UUID()), payload: .reset)
+        try await db.write { db in
+            try db.execute(sql: "INSERT INTO peer_inbox (id, envelope) VALUES (?, ?)",
+                arguments: [later.messageID.uuidString, try later.encoded()])
+        }
+        let laterRecovered = try await service.recoverReset()
+        let laterGeneration = try await service.generation()
+        XCTAssertTrue(laterRecovered)
+        XCTAssertEqual(laterGeneration, later.generation)
     }
 
     func testDelegateInboxSurvivesProcessExitBeforeActorHandoffAndRedactsAttemptQuery() async throws {
@@ -1212,8 +1513,21 @@ private struct SyncHarness {
 
 private actor SyncCredentials: CredentialStore {
     var values: [ConfigurationRevisionID: StoredWebhookCredentials] = [:]
+    private(set) var readCount = 0
+    private var suspendedRead: (id: ConfigurationRevisionID, entered: XCTestExpectation, gate: AsyncStream<Void>)?
     func save(_ value: StoredWebhookCredentials, for id: ConfigurationRevisionID) { values[id] = value }
-    func credentials(for id: ConfigurationRevisionID) -> StoredWebhookCredentials? { values[id] }
+    func credentials(for id: ConfigurationRevisionID) async -> StoredWebhookCredentials? {
+        readCount += 1
+        if let suspendedRead, suspendedRead.id == id {
+            self.suspendedRead = nil
+            suspendedRead.entered.fulfill()
+            for await _ in suspendedRead.gate {}
+        }
+        return values[id]
+    }
+    func suspendRead(of id: ConfigurationRevisionID, entered: XCTestExpectation, gate: AsyncStream<Void>) {
+        suspendedRead = (id, entered, gate)
+    }
     func remove(for id: ConfigurationRevisionID) { values[id] = nil }
     func removeAll() { values = [:] }
 }

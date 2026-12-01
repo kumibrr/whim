@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Synchronization
 import XCTest
 @testable import WhimCore
 
@@ -118,6 +119,141 @@ final class WhimServiceIntegrationTests: XCTestCase {
         XCTAssertEqual(unchanged.watchRecordingRevision, 1)
     }
 
+    func testFailedWatchTransferResubmitsWithoutBlockingCapture() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        _ = try await harness.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let credentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: harness.store, files: harness.files, databaseURL: harness.databaseURL,
+            root: harness.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+        let client = harness.makeService(peer: peer)
+        try await client.launch()
+        transport.connect()
+        try await peer.queueWatchRecordingPreferences(.init(revision: 1, preferences: .default))
+        let sent = try XCTUnwrap(transport.states.first)
+
+        let blocked = expectation(description: "Resubmission is waiting on the Watch configuration lookup")
+        await credentials.suspendReads(entered: blocked)
+        let retry = Task { try await client.receivePeer(.transferFailed(sent.messageID)) }
+        await fulfillment(of: [blocked], timeout: 2)
+
+        let started = expectation(description: "Record starts while the retry is still suspended")
+        let record = Task {
+            _ = try await client.startRecording(source: .iphone)
+            started.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(transport.states.map(\.messageID), [sent.messageID, sent.messageID])
+        await credentials.resumeReads()
+        try await retry.value
+        try await record.value
+        try await client.discardRecording()
+    }
+
+    func testWatchReconnectReplaysPreferencesOnceWithoutBlockingCapture() async throws {
+        let h = try WhimFacadeHarness(); defer { h.remove() }
+        _ = try await h.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let credentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials,
+            transport: transport, preferences: h.preferences)
+        let client = h.makeService(peer: peer)
+        try await client.launch()
+
+        let blocked = expectation(description: "Reconnect waits on the Watch configuration lookup")
+        await credentials.suspendReads(entered: blocked)
+        transport.connect()
+        let reconnect = Task { try await client.receivePeer(.activated) }
+        await fulfillment(of: [blocked], timeout: 2)
+
+        let started = expectation(description: "Record starts before reconnect finishes")
+        let record = Task {
+            _ = try await client.startRecording(source: .iphone)
+            started.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        await credentials.resumeReads()
+        try await reconnect.value
+        try await record.value
+        let transfers = transport.states.compactMap { envelope -> WatchRecordingPreferencesTransfer? in
+            if case .watchRecordingPreferences(let transfer) = envelope.payload { return transfer }
+            return nil
+        }
+        let saved = await h.preferences.load()
+        XCTAssertEqual(transfers, [.init(revision: saved.watchRecordingRevision, preferences: saved.watchRecording)])
+        try await client.discardRecording()
+    }
+
+    func testPreferenceSaveFinishesWhileStartupRecoveryInventoryWaits() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let entered = expectation(description: "Startup recovery is still reading its audio inventory")
+        let files = SuspendedRecoveryFiles(base: harness.files, entered: entered, blockInventory: true)
+        let client = harness.makeService(recoveryFiles: files)
+        let recovery = Task { try await client.launch() }
+        await fulfillment(of: [entered], timeout: 2)
+
+        let finished = expectation(description: "Settings Save finishes while recovery waits")
+        let save = Task {
+            try await client.updatePreferences(.init(retentionPolicy: .sevenDays, transcriptionEnabled: false,
+                transcriptionLocaleIdentifier: nil))
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        let saved = await harness.preferences.load()
+        XCTAssertEqual(saved.retentionPolicy, .sevenDays)
+        files.release()
+        try await save.value
+        try await recovery.value
+    }
+
+    func testSavingWatchPreferencesFinishesAndAllowsCaptureBeforeSyncCompletes() async throws {
+        let h = try WhimFacadeHarness(); defer { h.remove() }
+        _ = try await h.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let credentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials,
+            transport: transport, preferences: h.preferences)
+        let client = h.makeService(peer: peer)
+        try await client.launch()
+
+        let saved = expectation(description: "The locally saved settings are published")
+        let events = client.events()
+        let observer = Task {
+            for await event in events where event.type == .settingsChanged {
+                saved.fulfill()
+                break
+            }
+        }
+        defer { observer.cancel() }
+        let blocked = expectation(description: "Watch delivery is suspended at its configuration lookup")
+        await credentials.suspendReads(entered: blocked)
+        transport.connect()
+        let choice = WatchRecordingPreferences(autoStopEnabled: false, silenceDurationSeconds: 10)
+        let finished = expectation(description: "Save finishes while Watch sync is still suspended")
+        let update = Task {
+            try await client.updatePreferences(.init(retentionPolicy: .never, transcriptionEnabled: false,
+                transcriptionLocaleIdentifier: nil, watchRecording: choice))
+            finished.fulfill()
+        }
+        await fulfillment(of: [blocked], timeout: 2)
+
+        let started = expectation(description: "Record starts while Watch sync is still suspended")
+        let record = Task {
+            _ = try await client.startRecording(source: .iphone)
+            started.fulfill()
+        }
+        await fulfillment(of: [saved, finished, started], timeout: 2)
+        let current = await h.preferences.load()
+        XCTAssertEqual(current.watchRecording, choice)
+        XCTAssertEqual(current.watchRecordingRevision, 1)
+        await credentials.resumeReads()
+        try await update.value
+        try await record.value
+        try await client.discardRecording()
+    }
+
     // Break: facade reset recovery erases settings the peer has just replayed in the new generation.
     func testResetRecoveryKeepsReplayedWatchPreferencesBeforeCapture() async throws {
         let h = try WhimFacadeHarness()
@@ -218,6 +354,84 @@ final class WhimServiceIntegrationTests: XCTestCase {
         XCTAssertEqual(pending, BackgroundWork(earliest: harness.clock.now.addingTimeInterval(135), requiresNetwork: true))
         await harness.transport.resumeResponses()
         try await client.reset()
+    }
+
+    func testStartupSubmitsArchivedNotesInBatches() async throws {
+        let h = try WhimFacadeHarness(); defer { h.remove() }
+        _ = try await h.configuration.save(.init(endpoint: "https://example.com/whim"))
+        var ids: [NoteID] = []
+        for offset in 0..<66 {
+            let id = NoteID()
+            ids.append(id)
+            let createdAt = h.clock.now.addingTimeInterval(-Double(offset))
+            _ = try await h.store.saveFinalized(.init(id: id, recordingSessionID: .init(), title: "Archived Note",
+                titleSource: .timestamp, createdAt: createdAt, duration: 1, source: .iphone,
+                captureOutcome: .completed, requiresReview: false, audioURL: h.files.audioURL(for: id)))
+            _ = try await h.store.apply(.receipt(.init(attemptID: .init(), noteID: id,
+                receivedAt: createdAt, statusCode: 204)), to: id)
+            _ = try await h.store.markAudioExpired(noteID: id, at: createdAt)
+            try await h.store.markAudioCleanupCompleted(noteID: id)
+        }
+        let transport = RetentionPeerTransport(); transport.connect()
+        let credentials = FacadeCredentials()
+        let historyReads = Mutex(0)
+        let attemptReads = Mutex(0)
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in
+            db.trace { event in
+                let sql = event.description
+                if sql.contains("FROM notes LEFT JOIN deliveries ON deliveries.note_id = notes.id ORDER BY notes.created_at") {
+                    historyReads.withLock { $0 += 1 }
+                }
+                if sql.contains("FROM attempts WHERE note_id") { attemptReads.withLock { $0 += 1 } }
+            }
+        }
+        let store = try SQLiteWhimStore(database: DatabaseQueue(path: h.databaseURL.path, configuration: configuration),
+            now: { h.clock.now })
+        let peer = try ConnectivityMergeService(store: store, files: h.files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+
+        try await h.makeService(store: store, peer: peer).launch()
+
+        let metadata = transport.states.compactMap { envelope -> NoteID? in
+            if case .noteMetadata(let note) = envelope.payload { return note.id }
+            return nil
+        }
+        let receipts = transport.states.compactMap { envelope -> NoteID? in
+            if case .receipt(let receipt) = envelope.payload { return receipt.noteID }
+            return nil
+        }
+        XCTAssertEqual(metadata, ids)
+        XCTAssertEqual(receipts, ids)
+        XCTAssertEqual(historyReads.withLock { $0 }, 0, "Startup sync needs Note IDs, not a History projection")
+        XCTAssertEqual(attemptReads.withLock { $0 }, ids.count, "Each Note's Attempt rows are read once")
+        let configurationLookups = await credentials.readCount
+        XCTAssertEqual(configurationLookups, 2, "Startup drains the queue in batches of 64 Notes")
+    }
+
+    func testCaptureCommandsFinishWhileMaintenanceIsSchedulingBackgroundWork() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let scheduling = expectation(description: "Maintenance reached the background scheduler")
+        let background = SuspendedBackgroundScheduler(entered: scheduling)
+        let client = harness.makeService(background: background)
+        let recording = try await client.startRecording(source: .iphone)
+        let maintenance = Task { try await client.maintain() }
+        await fulfillment(of: [scheduling], timeout: 2)
+
+        let completed = expectation(description: "Stop saves and Record starts while maintenance is suspended")
+        let capture = Task {
+            let saved = try await client.stopRecording()
+            XCTAssertNotNil(saved)
+            let next = try await client.startRecording(source: .iphone)
+            XCTAssertNotEqual(next.sessionID, recording.sessionID)
+            completed.fulfill()
+        }
+        await fulfillment(of: [completed], timeout: 2)
+        await background.release()
+        try await maintenance.value
+        try await capture.value
+        try await client.discardRecording()
     }
 
     func testMaintenanceSchedulesOfflineDeliveryAndResetCancelsIt() async throws {
@@ -566,6 +780,35 @@ final class WhimServiceIntegrationTests: XCTestCase {
         XCTAssertEqual(saved?.requiresReview, false)
     }
 
+    func testRetryDeliversSavedNoteWhileStartupRecoveryInventoryWaits() async throws {
+        let harness = try WhimFacadeHarness(responses: [.init(statusCode: 400), .init(statusCode: 204)])
+        defer { harness.remove() }
+        _ = try await harness.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let previousRun = harness.makeService()
+        _ = try await previousRun.startRecording(source: .iphone)
+        let saved = try await previousRun.stopRecording()
+        let id = try XCTUnwrap(saved).id
+        _ = try await waitForNote(client: previousRun, status: .failed)
+
+        let entered = expectation(description: "Startup recovery is still reading its audio inventory")
+        let files = SuspendedRecoveryFiles(base: harness.files, entered: entered, blockInventory: true)
+        let client = harness.makeService(recoveryFiles: files)
+        let recovery = Task { try await client.launch() }
+        await fulfillment(of: [entered], timeout: 2)
+
+        let delivered = expectation(description: "Retry completes while the inventory is suspended")
+        let retry = Task {
+            try await client.retry(noteID: id)
+            delivered.fulfill()
+        }
+        await fulfillment(of: [delivered], timeout: 2)
+        let note = try? await client.note(id: id)
+        XCTAssertEqual(note?.status, .sent)
+        files.release()
+        try await retry.value
+        try await recovery.value
+    }
+
     func testSlowManualRetryDoesNotBlockStoppingAnActiveRecording() async throws {
         let harness = try WhimFacadeHarness(responses: [.init(statusCode: 400), .init(statusCode: 204)])
         defer { harness.remove() }
@@ -658,6 +901,242 @@ final class WhimServiceIntegrationTests: XCTestCase {
         let detail = try await client.note(id: note.id)
         XCTAssertFalse(try XCTUnwrap(detail).hasLocalAudio)
     }
+
+    func testRecordDoesNotWaitForAnOlderNotesAudioValidation() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(),
+            title: "Older Note", titleSource: .timestamp, createdAt: harness.clock.now, duration: 1,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: url))
+        let decoding = expectation(description: "The older Note is being decoded")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let files = CountingAudioValidationFiles(base: harness.files, beforeValidation: {
+            decoding.fulfill()
+            release.wait()
+        })
+        let client: any WhimClient = harness.makeService(mediaFiles: files)
+        let detail = Task { try await client.note(id: id) }
+        await fulfillment(of: [decoding], timeout: 2)
+
+        let captureStarted = expectation(description: "Record starts before decoding finishes")
+        let capture = Task {
+            let recording = try await client.startRecording(source: .iphone)
+            captureStarted.fulfill()
+            return recording
+        }
+        await fulfillment(of: [captureStarted], timeout: 2)
+        // Even a readable replacement must earn its own validation.
+        let audio = try Data(contentsOf: url)
+        try audio.write(to: url, options: .atomic)
+        release.signal()
+        _ = try await capture.value
+        let checked = try await detail.value
+        XCTAssertEqual(checked?.hasLocalAudio, false)
+        try await client.discardRecording()
+    }
+
+    func testRecordSupersedesPlayWhileAudioValidationIsPending() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(),
+            title: "Older Note", titleSource: .timestamp, createdAt: harness.clock.now, duration: 1,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: url))
+        let decoding = expectation(description: "Play is waiting for its audio check")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let files = CountingAudioValidationFiles(base: harness.files, beforeValidation: {
+            decoding.fulfill()
+            release.wait()
+        })
+        let client: any WhimClient = harness.makeService(playback: FacadePlayback(), mediaFiles: files)
+        let play = Task { try await client.playNote(id) }
+        await fulfillment(of: [decoding], timeout: 2)
+
+        let captureFinished = expectation(description: "Record and Discard finish before the audio check")
+        let capture = Task {
+            _ = try await client.startRecording(source: .iphone)
+            try await client.discardRecording()
+            captureFinished.fulfill()
+        }
+        await fulfillment(of: [captureFinished], timeout: 2)
+        release.signal()
+        try await capture.value
+        do {
+            _ = try await play.value
+            XCTFail("Play must stay canceled after recording has already ended")
+        } catch is CancellationError {}
+        let playing = await client.playbackSnapshot()
+        XCTAssertNil(playing)
+    }
+
+    func testExpiredAudioIsNeverDecodedOrPlayedWhileDeletionIsPending() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let audioURL = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: audioURL)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(),
+            title: "Expired Note", titleSource: .timestamp, createdAt: harness.clock.now, duration: 1,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: audioURL))
+        _ = try await harness.store.apply(.receipt(.init(attemptID: .init(), noteID: id,
+            receivedAt: harness.clock.now, statusCode: 204)), to: id)
+        let expired = try await harness.store.markAudioExpired(noteID: id, at: harness.clock.now)
+        XCTAssertTrue(expired)
+
+        let files = CountingAudioValidationFiles(base: harness.files)
+        let client = harness.makeService(playback: FacadePlayback(), mediaFiles: files)
+        let detail = try await client.note(id: id)
+        let waveform = try await client.waveform(noteID: id)
+        XCTAssertEqual(detail?.hasLocalAudio, false)
+        XCTAssertEqual(waveform, .unavailable)
+        do {
+            _ = try await client.playNote(id)
+            XCTFail("Persisted expiry must take effect before physical deletion")
+        } catch WhimServiceError.audioUnavailable {}
+        XCTAssertEqual(files.validationCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+    }
+
+    func testColdDetailAndPlayReuseRecoveryValidationUntilAudioChanges() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(),
+            title: "Previously verified Note", titleSource: .timestamp, createdAt: harness.clock.now, duration: 1,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: url))
+        try await RecoveryScanner(store: harness.store, files: harness.files).scan()
+
+        let reopened: any WhimStore = try SQLiteWhimStore.open(at: harness.databaseURL)
+        let files = CountingAudioValidationFiles(base: harness.files)
+        let detailClient = harness.makeService(store: reopened, mediaFiles: files)
+        let detail = try await detailClient.note(id: id)
+        XCTAssertEqual(detail?.hasLocalAudio, true)
+        XCTAssertEqual(files.validationCount, 0, "Detail reuses the saved validation on its first read")
+
+        let player = harness.makeService(playback: FacadePlayback(), store: reopened, mediaFiles: files)
+        let playing = try await player.playNote(id)
+        XCTAssertTrue(playing.isPlaying)
+        XCTAssertEqual(files.validationCount, 0, "Play can also be the first action after relaunch")
+        await player.stopPlayback()
+
+        let original = try Data(contentsOf: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.write(contentsOf: Data(repeating: 0, count: original.count))
+        try writer.close()
+        let modified = try XCTUnwrap(attributes[.modificationDate] as? Date)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+
+        let coldPlayer = harness.makeService(playback: FacadePlayback(), store: reopened, mediaFiles: files)
+        do {
+            _ = try await coldPlayer.playNote(id)
+            XCTFail("The persisted validation must not authorize playback after an in-place replacement")
+        } catch WhimServiceError.audioUnavailable {}
+        XCTAssertEqual(files.validationCount, 1)
+    }
+
+    func testPlayAndWaveformReadAudioWithoutDecodingDeliveryHistory() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(),
+            title: "Delivered Note", titleSource: .timestamp, createdAt: harness.clock.now, duration: 1,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: url))
+        let attemptID = AttemptID()
+        _ = try await harness.store.apply(.receipt(.init(attemptID: attemptID, noteID: id,
+            receivedAt: harness.clock.now, statusCode: 204)), to: id)
+        try await DatabaseQueue(path: harness.databaseURL.path).write { db in
+            try db.execute(sql: "UPDATE attempts SET metadata = ? WHERE id = ?",
+                arguments: [Data("Invalid archived Attempt".utf8), attemptID.rawValue.uuidString])
+        }
+
+        let client = harness.makeService(playback: FacadePlayback())
+        let playback = try await client.playNote(id)
+        XCTAssertTrue(playback.isPlaying)
+        await client.stopPlayback()
+        let waveform = try await client.waveform(noteID: id)
+        guard case .samples(let samples) = waveform else { return XCTFail("Expected waveform from valid audio") }
+        XCTAssertEqual(samples.count, 64)
+    }
+
+    func testWaveformReusesSavedSamplesAcrossReopenUntilAudioChanges() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(),
+            title: "Note with waveform", titleSource: .timestamp, createdAt: harness.clock.now, duration: 1,
+            source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: url))
+
+        let original = CountingPersistableWaveform(peak: 0.25)
+        let first = try await harness.makeService(waveform: original).waveform(noteID: id)
+        XCTAssertEqual(first, .samples(Array(repeating: 0.25, count: 64)))
+
+        let reopened: any WhimStore = try SQLiteWhimStore.open(at: harness.databaseURL)
+        let replacement = CountingPersistableWaveform(peak: 0.75)
+        let cached = try await harness.makeService(store: reopened, waveform: replacement).waveform(noteID: id)
+        let cachedDecodes = await replacement.decodeCount
+        XCTAssertEqual(cached, first)
+        XCTAssertEqual(cachedDecodes, 0)
+
+        let contents = try Data(contentsOf: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.write(contentsOf: contents)
+        try writer.close()
+        let modified = try XCTUnwrap(attributes[.modificationDate] as? Date)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+
+        let changed = try await harness.makeService(store: reopened, waveform: replacement).waveform(noteID: id)
+        let changedDecodes = await replacement.decodeCount
+        XCTAssertEqual(changed, .samples(Array(repeating: 0.75, count: 64)))
+        XCTAssertEqual(changedDecodes, 1)
+    }
+
+    func testMediaActionsReuseSavedWaveformValidationAcrossLaunchesUntilAudioChanges() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let files = CountingAudioValidationFiles(base: harness.files)
+        let client = harness.makeService(playback: FacadePlayback(), mediaFiles: files)
+        _ = try await client.startRecording(source: .iphone)
+        let saved = try await client.stopRecording()
+        let id = try XCTUnwrap(saved?.id)
+        let audioURL = harness.files.audioURL(for: id)
+
+        let waveform = try await client.waveform(noteID: id)
+        guard case .samples = waveform else { return XCTFail("Expected waveform from valid audio") }
+        let reopened: any WhimStore = try SQLiteWhimStore.open(at: harness.databaseURL)
+        let detail = try await harness.makeService(store: reopened, mediaFiles: files).note(id: id)
+        let reopenedClient = harness.makeService(playback: FacadePlayback(), store: reopened, mediaFiles: files)
+        let playback = try await reopenedClient.playNote(id)
+        XCTAssertEqual(detail?.hasLocalAudio, true)
+        XCTAssertTrue(playback.isPlaying)
+        XCTAssertEqual(files.validationCount, 0, "The waveform already decoded the file")
+        await reopenedClient.stopPlayback()
+
+        let original = try Data(contentsOf: audioURL)
+        let attributes = try FileManager.default.attributesOfItem(atPath: audioURL.path)
+        let modified = try XCTUnwrap(attributes[.modificationDate] as? Date)
+        try Data(repeating: 0, count: original.count).write(to: audioURL)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: audioURL.path)
+        do {
+            _ = try await reopenedClient.playNote(id)
+            XCTFail("Corrupted audio must be checked again even if its size and modification date match")
+        } catch WhimServiceError.audioUnavailable {}
+        XCTAssertEqual(files.validationCount, 1)
+    }
     func testOfflineQueuedNoteResumesOnceOnConnectivityWake() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }
@@ -725,6 +1204,97 @@ final class WhimServiceIntegrationTests: XCTestCase {
         let reset = try await client.settings()
         XCTAssertFalse(reset.onboardingCompleted)
     }
+    func testWebhookSaveUpdatesSetupRequiredNoteWithoutReadingDeliveredHistory() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let client = harness.makeService()
+        try await client.launch()
+        let now = harness.clock.now
+        let pending = NoteID(), delivered = NoteID()
+        for id in [pending, delivered] {
+            _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(), title: "Note",
+                titleSource: .timestamp, createdAt: now, duration: 2, source: .iphone,
+                captureOutcome: .completed, requiresReview: false, audioURL: harness.files.audioURL(for: id)))
+        }
+        _ = try await harness.store.apply(.receipt(.init(attemptID: .init(), noteID: delivered,
+            receivedAt: now, statusCode: 204)), to: delivered)
+        try await DatabaseQueue(path: harness.databaseURL.path).write { db in
+            try db.execute(sql: "UPDATE notes SET metadata = ? WHERE id = ?",
+                arguments: [Data([0]), delivered.rawValue.uuidString])
+        }
+
+        let updated = expectation(description: "The Note awaiting setup becomes queued")
+        let events = client.events()
+        let observer = Task {
+            for await event in events where event.note?.id == pending && event.note?.status == .queued {
+                updated.fulfill()
+                break
+            }
+        }
+        defer { observer.cancel() }
+        let result = try await client.patchWebhook(.init(endpoint: "https://example.com/new"))
+        XCTAssertEqual(result.setupRequiredCount, 1)
+        XCTAssertEqual(result.failedCount, 0)
+        await fulfillment(of: [updated], timeout: 2)
+    }
+
+    func testWebhookPatchFinishesWhileStartupRecoveryInventoryWaits() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let entered = expectation(description: "Startup recovery is still reading its audio inventory")
+        let files = SuspendedRecoveryFiles(base: harness.files, entered: entered, blockInventory: true)
+        let client = harness.makeService(recoveryFiles: files)
+        let recovery = Task { try await client.launch() }
+        await fulfillment(of: [entered], timeout: 2)
+
+        let finished = expectation(description: "Webhook Save finishes while recovery waits")
+        let save = Task {
+            let result = try await client.patchWebhook(.init(endpoint: "https://example.com/settings"))
+            finished.fulfill()
+            return result
+        }
+        await fulfillment(of: [finished], timeout: 2)
+        let settings = try await client.settings()
+        XCTAssertEqual(settings.webhook?.destination.path, "/settings")
+        files.release()
+        _ = try await save.value
+        try await recovery.value
+    }
+
+    func testWebhookPatchFinishesAndAllowsRecordingWhileWatchPublishingWaits() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let watchCredentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: harness.store, files: harness.files, databaseURL: harness.databaseURL,
+            root: harness.root.appendingPathComponent("Peer"), device: .iphone, credentials: watchCredentials,
+            transport: transport)
+        let client = harness.makeService(peer: peer)
+        try await client.launch()
+
+        let publishing = expectation(description: "Watch publishing waits for its credential lookup")
+        await watchCredentials.suspendReads(entered: publishing)
+        transport.connect()
+        let saved = expectation(description: "Webhook Save finishes while Watch publishing waits")
+        let save = Task {
+            let result = try await client.patchWebhook(.init(endpoint: "https://example.com/new"))
+            saved.fulfill()
+            return result
+        }
+        await fulfillment(of: [publishing], timeout: 2)
+
+        let started = expectation(description: "Record starts while Watch publishing waits")
+        let record = Task {
+            _ = try await client.startRecording(source: .iphone)
+            started.fulfill()
+        }
+        await fulfillment(of: [saved, started], timeout: 2)
+        let settings = try await client.settings()
+        XCTAssertEqual(settings.webhook?.destination.path, "/new")
+        await watchCredentials.resumeReads()
+        let result = try await save.value
+        XCTAssertEqual(settings.webhook?.revisionID, result.revisionID)
+        try await record.value
+        try await client.discardRecording()
+    }
+
     func testSettingsReadAndPatchPreserveMaskedSecretsAndEndpointQuery() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }
@@ -821,6 +1391,55 @@ final class WhimServiceIntegrationTests: XCTestCase {
         XCTAssertTrue(notes.isEmpty)
     }
 
+    func testWebhookErrorsDoNotReadEachNoteInHistory() async throws {
+        let h = try WhimFacadeHarness()
+        defer { h.remove() }
+        let now = h.clock.now
+        let endpoint = SanitizedEndpoint(scheme: "https", host: "example.com", path: "/whim")
+        let revision = ConfigurationRevision(id: ConfigurationRevisionID(), changedAt: now, endpoint: endpoint)
+        try await h.store.saveConfigurationRevision(revision)
+        let failedID = NoteID()
+        for offset in 0..<200 {
+            let id = offset == 0 ? failedID : NoteID()
+            _ = try await h.store.saveFinalized(.init(id: id, recordingSessionID: RecordingSessionID(),
+                title: "Note \(offset)", titleSource: .timestamp, createdAt: now, duration: 2,
+                source: .iphone, captureOutcome: .completed, requiresReview: false, audioURL: h.files.audioURL(for: id)))
+            if offset != 0 {
+                _ = try await h.store.apply(.receipt(.init(attemptID: AttemptID(), noteID: id,
+                    receivedAt: now, statusCode: 204)), to: id)
+            }
+        }
+        let attempt = Attempt(noteID: failedID, configurationRevisionID: revision.id, device: .appleWatch,
+            endpoint: endpoint, startedAt: now)
+        _ = try await h.store.apply(.attemptFailed(.init(attempt: attempt, failedAt: now,
+            reason: .httpStatus(400), responseExcerpt: "Audio rejected")), to: failedID)
+        _ = try await h.store.apply(.receipt(.init(attemptID: AttemptID(), noteID: failedID,
+            receivedAt: now, statusCode: 204)), to: failedID)
+        try await h.store.updateTitle(noteID: failedID, title: "Renamed Note", source: .transcription)
+        let configurationError = WebhookErrorProjection(testID: "config-failure", failedAt: now.addingTimeInterval(1),
+            destination: endpoint, statusCode: 422, message: "Configuration rejected")
+        try await h.store.saveConfigurationTestError(configurationError)
+
+        let selects = Mutex(0)
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in
+            db.trace { event in
+                let sql = event.description
+                if sql.hasPrefix("SELECT"), !sql.contains("FROM sqlite_master") {
+                    selects.withLock { $0 += 1 }
+                }
+            }
+        }
+        let store = try SQLiteWhimStore(database: DatabaseQueue(path: h.databaseURL.path, configuration: configuration), now: { now })
+        let errors = try await h.makeService(store: store).webhookErrors()
+
+        XCTAssertEqual(errors.map(\.attemptID), [configurationError.attemptID, attempt.id.rawValue.uuidString.lowercased()])
+        XCTAssertEqual(errors.last?.noteTitle, "Renamed Note")
+        XCTAssertEqual(errors.last?.device, .appleWatch)
+        XCTAssertEqual(errors.last?.message, "Audio rejected")
+        XCTAssertLessThanOrEqual(selects.withLock { $0 }, 3)
+    }
+
     func testWebhookErrorsListReceivedFailureMessagesNewestFirst() async throws {
         let harness = try WhimFacadeHarness(responses: [
             HTTPResponse(statusCode: 400, body: Data("Missing field: event".utf8)),
@@ -867,10 +1486,19 @@ final class WhimServiceIntegrationTests: XCTestCase {
         try await client.sendRecovered(noteID: session.noteID)
         let persistedAttempts = try await harness.store.deliveryAttempts(noteID: session.noteID)
         let live = try await client.note(id: session.noteID)
-        let reopenedStore = try SQLiteWhimStore.open(at: harness.databaseURL, now: { harness.clock.now })
+        let attemptReads = Mutex(0)
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in
+            db.trace { event in
+                if event.description.contains("FROM attempts WHERE note_id") { attemptReads.withLock { $0 += 1 } }
+            }
+        }
+        let reopenedStore = try SQLiteWhimStore(database: DatabaseQueue(path: harness.databaseURL.path, configuration: configuration),
+            now: { harness.clock.now })
         let reopenedClient: any WhimClient = harness.makeService(store: reopenedStore)
         let reopened = try await reopenedClient.note(id: session.noteID)
 
+        XCTAssertEqual(attemptReads.withLock { $0 }, 1, "Note detail reuses the Attempt rows read for delivery status")
         XCTAssertEqual(persistedAttempts.count, 1)
         for detail in [live, reopened] {
             XCTAssertEqual(detail?.attempts.count, 1)
@@ -908,6 +1536,101 @@ final class WhimServiceIntegrationTests: XCTestCase {
         XCTAssertEqual(transcriptionCount, 1)
         XCTAssertEqual(transportCount, 1)
         XCTAssertEqual(stopped?.status, .queued)
+    }
+
+    func testDeliveryStartsWhileWatchConfigurationLookupIsSuspended() async throws {
+        let h = try WhimFacadeHarness(); defer { h.remove() }
+        _ = try await h.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let peerCredentials = FacadeCredentials()
+        let peerTransport = RetentionPeerTransport(); peerTransport.connect()
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: peerCredentials, transport: peerTransport)
+        let client = h.makeService(peer: peer)
+        let peerBlocked = expectation(description: "Watch sync is waiting for its configuration lookup")
+        await peerCredentials.suspendReads(entered: peerBlocked)
+        await h.transport.suspendResponses()
+        _ = try await client.startRecording(source: .iphone)
+        _ = try await client.stopRecording()
+
+        let requestStarted = expectation(description: "Delivery starts while the Watch lookup is pending")
+        let observed = Task {
+            await h.transport.waitForRequestCount(1)
+            requestStarted.fulfill()
+        }
+        await fulfillment(of: [peerBlocked, requestStarted], timeout: 2)
+        await peerCredentials.resumeReads()
+        await h.transport.resumeResponses()
+        await observed.value
+        try await client.maintain()
+    }
+
+    func testReceiptPublishesSentWhileWatchConfigurationLookupIsSuspended() async throws {
+        let h = try WhimFacadeHarness(); defer { h.remove() }
+        _ = try await h.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let peerCredentials = FacadeCredentials()
+        let peerTransport = RetentionPeerTransport(); peerTransport.connect()
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: peerCredentials, transport: peerTransport)
+        let client = h.makeService(peer: peer)
+        await h.transport.suspendResponses()
+        let stream = client.events()
+        _ = try await client.startRecording(source: .iphone)
+        let stopped = try await client.stopRecording()
+        let saved = try XCTUnwrap(stopped)
+        await h.transport.waitForRequestCount(1)
+
+        let peerBlocked = expectation(description: "Watch sync is waiting for its configuration lookup")
+        await peerCredentials.suspendReads(entered: peerBlocked)
+        let sent = expectation(description: "The locally saved Note already shows Sent")
+        let observation = Task {
+            for await event in stream where event.type == .noteChanged {
+                if event.note?.id == saved.id, event.note?.status == .sent {
+                    sent.fulfill()
+                    break
+                }
+            }
+        }
+        await h.transport.resumeResponses()
+        await fulfillment(of: [peerBlocked, sent], timeout: 2)
+        await peerCredentials.resumeReads()
+        observation.cancel()
+        await observation.value
+        try await client.maintain()
+        XCTAssertTrue(peerTransport.states.contains {
+            if case .receipt(let receipt) = $0.payload { return receipt.noteID == saved.id }
+            return false
+        })
+    }
+
+    func testReceiptPublishesSentWhileMaintenanceIsSchedulingBackgroundWork() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        _ = try await harness.configuration.save(.init(endpoint: "https://example.com/whim"))
+        await harness.transport.suspendResponses()
+        let scheduling = expectation(description: "Maintenance reached the background scheduler")
+        let background = SuspendedBackgroundScheduler(entered: scheduling)
+        let client = harness.makeService(background: background)
+        let stream = client.events()
+        _ = try await client.startRecording(source: .iphone)
+        let stopped = try await client.stopRecording()
+        let saved = try XCTUnwrap(stopped)
+        await fulfillment(of: [scheduling], timeout: 2)
+
+        let sent = expectation(description: "The saved Note shows Sent while maintenance is suspended")
+        let observation = Task {
+            for await event in stream where event.type == .noteChanged {
+                if event.note?.id == saved.id, event.note?.status == .sent {
+                    sent.fulfill()
+                    break
+                }
+            }
+        }
+        await harness.transport.resumeResponses()
+        await fulfillment(of: [sent], timeout: 2)
+        observation.cancel()
+        await observation.value
+        await background.release()
+        try await client.maintain()
     }
 
     func testScheduledAttemptPublishesSendingBeforeTransportCompletes() async throws {
@@ -1191,6 +1914,8 @@ private final class WhimFacadeHarness: @unchecked Sendable {
                      store selectedStore: (any WhimStore)? = nil,
                      requestBuilder: WebhookRequestBuilder = WebhookRequestBuilder(),
                      peer: ConnectivityMergeService? = nil,
+                     mediaFiles: (any AudioFileManaging)? = nil,
+                     waveform: any AudioWaveformAdapter = AVAudioWaveformAdapter(),
                      recoveryFiles: (any AudioFileManaging)? = nil,
                      recorder selectedRecorder: (any AudioRecorder)? = nil,
                      background: any BackgroundScheduling = NoBackgroundScheduler(),
@@ -1205,10 +1930,10 @@ private final class WhimFacadeHarness: @unchecked Sendable {
         let recording = RecordingService(recorder: selectedRecorder ?? recorder, store: selectedStore, files: files)
         let configurationTest = ConfigurationTestService(credentials: credentials, transport: transport,
             fixtureAudioURL: root.appendingPathComponent("test.m4a"), appVersion: "1.0.0", appBuild: "1")
-        return WhimService(recording: recording, store: selectedStore, files: files, title: title,
+        return WhimService(recording: recording, store: selectedStore, files: mediaFiles ?? files, title: title,
             delivery: delivery, configuration: configuration, configurationTest: configurationTest,
             recovery: RecoveryScanner(store: selectedStore, files: recoveryFiles ?? files), preferences: preferences ?? self.preferences,
-            credentials: credentials, scheduler: scheduler, permissions: permissions, playback: playback, peer: peer, clock: clock,
+            credentials: credentials, scheduler: scheduler, permissions: permissions, playback: playback, peer: peer, waveform: waveform, clock: clock,
             background: background)
     }
 
@@ -1246,6 +1971,49 @@ private actor FacadePlayback: PlaybackAdapter {
     }
     func stop() { value = nil }
     func snapshot() -> PlaybackProjection? { value }
+}
+
+private actor CountingPersistableWaveform: AudioWaveformAdapter {
+    nonisolated let persistenceVersion: String? = "test-peaks-v1"
+    private let peak: Float
+    private(set) var decodeCount = 0
+
+    init(peak: Float) { self.peak = peak }
+
+    func waveform(at url: URL) -> [Float] {
+        decodeCount += 1
+        return Array(repeating: peak, count: 64)
+    }
+}
+
+final class CountingAudioValidationFiles: AudioFileManaging {
+    let base: AudioFileStore
+    private let validations = Mutex(0)
+    private let validationURL: URL?
+    private let beforeValidation: @Sendable () -> Void
+    init(base: AudioFileStore, validationURL: URL? = nil, beforeValidation: @escaping @Sendable () -> Void = {}) {
+        self.base = base
+        self.validationURL = validationURL
+        self.beforeValidation = beforeValidation
+    }
+    var validationCount: Int { validations.withLock { $0 } }
+    func audioError(at url: URL) -> LocalAudioError? {
+        validations.withLock { $0 += 1 }
+        if validationURL == nil || validationURL == url { beforeValidation() }
+        return base.audioError(at: url)
+    }
+    func claimOwnership(noteID: NoteID) throws -> AudioFileOwnership? { try base.claimOwnership(noteID: noteID) }
+    func deleteTemporary(sessionID: RecordingSessionID) throws { try base.deleteTemporary(sessionID: sessionID) }
+    func durableNoteIDs() throws -> [NoteID] { try base.durableNoteIDs() }
+    func durableAudio(noteID: NoteID) throws -> FinalizedAudio? { try base.durableAudio(noteID: noteID) }
+    func audioURL(for noteID: NoteID) -> URL { base.audioURL(for: noteID) }
+    func temporaryURL(for sessionID: RecordingSessionID) throws -> URL { try base.temporaryURL(for: sessionID) }
+    func finalize(sessionID: RecordingSessionID, noteID: NoteID) throws -> FinalizedAudio {
+        try base.finalize(sessionID: sessionID, noteID: noteID)
+    }
+    func makeDeliveredProtectionStrict(noteID: NoteID) throws { try base.makeDeliveredProtectionStrict(noteID: noteID) }
+    func delete(noteID: NoteID) throws { try base.delete(noteID: noteID) }
+    func playablePartial(sessionID: RecordingSessionID) throws -> PartialAudio? { try base.playablePartial(sessionID: sessionID) }
 }
 
 private actor FacadeRecorder: AudioRecorder {
@@ -1309,8 +2077,26 @@ private final class BlockingFacadeTranscriber: Transcriber, @unchecked Sendable 
 
 private actor FacadeCredentials: CredentialStore {
     private var values: [ConfigurationRevisionID: StoredWebhookCredentials] = [:]
+    private var suspendedRead: XCTestExpectation?
+    private var readWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var readCount = 0
     func save(_ credentials: StoredWebhookCredentials, for revisionID: ConfigurationRevisionID) { values[revisionID] = credentials }
-    func credentials(for revisionID: ConfigurationRevisionID) -> StoredWebhookCredentials? { values[revisionID] }
+    func credentials(for revisionID: ConfigurationRevisionID) async -> StoredWebhookCredentials? {
+        readCount += 1
+        if let suspendedRead {
+            await withCheckedContinuation { continuation in
+                if readWaiters.isEmpty { suspendedRead.fulfill() }
+                readWaiters.append(continuation)
+            }
+        }
+        return values[revisionID]
+    }
+    func suspendReads(entered: XCTestExpectation) { suspendedRead = entered }
+    func resumeReads() {
+        suspendedRead = nil
+        for waiter in readWaiters { waiter.resume() }
+        readWaiters.removeAll()
+    }
     func remove(for revisionID: ConfigurationRevisionID) { values[revisionID] = nil }
     func removeAll() { values.removeAll() }
     var count: Int { values.count }
@@ -1475,6 +2261,138 @@ final class CrossDeviceRaceTests: XCTestCase {
         XCTAssertNil(note?.audioExpiredAt)
     }
 
+    func testDeletingNotePublishesAndAllowsRecordingWhileWatchSyncWaits() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        _ = try await harness.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let credentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: harness.store, files: harness.files, databaseURL: harness.databaseURL,
+            root: harness.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+        let client = harness.makeService(peer: peer)
+        try await client.launch()
+        let id = NoteID()
+        let audio = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: audio)
+        _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(), title: "Note",
+            titleSource: .timestamp, createdAt: harness.clock.now, duration: 2, source: .iphone,
+            captureOutcome: .completed, requiresReview: false, audioURL: audio))
+
+        let deleted = expectation(description: "The locally deleted Note disappears from History")
+        let events = client.events()
+        let observer = Task {
+            for await event in events where event.type == .noteDeleted && event.noteID == id.rawValue.uuidString.lowercased() {
+                deleted.fulfill()
+                break
+            }
+        }
+        defer { observer.cancel() }
+        let blocked = expectation(description: "Watch sync waits on configuration lookup")
+        await credentials.suspendReads(entered: blocked)
+        transport.connect()
+        let finished = expectation(description: "Delete returns before Watch sync completes")
+        let deletion = Task {
+            try await client.delete(noteID: id)
+            finished.fulfill()
+        }
+        await fulfillment(of: [blocked], timeout: 2)
+
+        let started = expectation(description: "Record starts while Watch sync is still suspended")
+        let record = Task {
+            _ = try await client.startRecording(source: .iphone)
+            started.fulfill()
+        }
+        await fulfillment(of: [deleted, finished, started], timeout: 2)
+        let saved = try await harness.store.note(id: id)
+        XCTAssertNil(saved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertTrue(transport.states.contains { $0.payload == .deletion(id) })
+        await credentials.resumeReads()
+        try await deletion.value
+        try await record.value
+        try await client.discardRecording()
+    }
+
+    func testBulkRetryIncludesFailedWatchAudioAndSkipsUnrelatedDeliveredHistory() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let peer = try ConnectivityMergeService(store: harness.store, files: harness.files, databaseURL: harness.databaseURL,
+            root: harness.root.appendingPathComponent("Peer"), device: .iphone)
+        let client = harness.makeService(peer: peer)
+        try await client.launch()
+        let archive = NoteID(), watch = NoteID()
+        for id in [archive, watch] {
+            _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(), title: "Note",
+                titleSource: .timestamp, createdAt: harness.clock.now, duration: 2,
+                source: id == watch ? .appleWatch : .iphone, captureOutcome: .completed, requiresReview: false,
+                audioURL: harness.files.audioURL(for: id)))
+            _ = try await harness.store.apply(.receipt(.init(attemptID: .init(), noteID: id,
+                receivedAt: harness.clock.now, statusCode: 204)), to: id)
+        }
+        try await harness.store.setAudioSynchronization(.init(status: .failed, transferCount: 3), noteID: watch)
+        try await DatabaseQueue(path: harness.databaseURL.path).write { db in
+            try db.execute(sql: "UPDATE notes SET metadata = ? WHERE id = ?",
+                arguments: [Data([0]), archive.rawValue.uuidString])
+        }
+
+        let count = try await client.retryAllFailed()
+        XCTAssertEqual(count, 1)
+        let retry = try await harness.store.note(id: watch)
+        XCTAssertEqual(retry?.audioSynchronization?.status, .retrying)
+        XCTAssertEqual(retry?.delivery.status, .sent)
+        let requests = await harness.transport.requestCount
+        XCTAssertEqual(requests, 0)
+    }
+
+    func testWatchAudioRetryPublishesAndAllowsRecordingWhileSyncWaits() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        _ = try await harness.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let credentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: harness.store, files: harness.files, databaseURL: harness.databaseURL,
+            root: harness.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+        let client = harness.makeService(peer: peer)
+        let id = NoteID()
+        try await client.receivePeer(.message(.init(payload: .noteMetadata(.init(id: id, recordingSessionID: .init(),
+            title: "Waiting on Watch", titleSource: .timestamp, createdAt: harness.clock.now, duration: 2,
+            source: .appleWatch, captureOutcome: .completed, requiresReview: false)))))
+        try await harness.store.setAudioSynchronization(.init(status: .failed, transferCount: 3), noteID: id)
+
+        let published = expectation(description: "The locally staged retry is published")
+        let events = client.events()
+        let observer = Task {
+            for await event in events where event.note?.id == id && event.note?.audioSynchronization?.status == .retrying {
+                published.fulfill()
+                break
+            }
+        }
+        defer { observer.cancel() }
+        let blocked = expectation(description: "Watch sync waits on configuration lookup")
+        await credentials.suspendReads(entered: blocked)
+        transport.connect()
+        let finished = expectation(description: "Retry returns while Watch sync is still suspended")
+        let retry = Task {
+            try await client.retry(noteID: id)
+            finished.fulfill()
+        }
+        await fulfillment(of: [blocked], timeout: 2)
+
+        let started = expectation(description: "Record starts while Watch sync is still suspended")
+        let record = Task {
+            _ = try await client.startRecording(source: .iphone)
+            started.fulfill()
+        }
+        await fulfillment(of: [published, finished, started], timeout: 2)
+        let saved = try await harness.store.note(id: id)
+        XCTAssertNotNil(saved?.audioSynchronization?.requestID)
+        XCTAssertTrue(transport.states.contains { envelope in
+            guard case .audioRequest(let request) = envelope.payload else { return false }
+            return request.noteID == id && request.requestID == saved?.audioSynchronization?.requestID
+        })
+        await credentials.resumeReads()
+        try await retry.value
+        try await record.value
+        try await client.discardRecording()
+    }
+
     func testPendingWatchNoteCanRetrySynchronizationAndBeDeletedWithoutDeliveryOrResurrection() async throws {
         let h = try WhimFacadeHarness(); defer { h.remove() }
         _ = try await h.configuration.save(.init(endpoint: "https://example.com/receive"))
@@ -1536,6 +2454,50 @@ final class CrossDeviceRaceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: audio.url.path))
     }
 
+    func testPeerReceiptPublishesAndReleasesCaptureBeforeSyncCompletes() async throws {
+        let h = try WhimFacadeHarness(); defer { h.remove() }
+        _ = try await h.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let credentials = FacadeCredentials()
+        let transport = RetentionPeerTransport()
+        let peer = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: credentials, transport: transport)
+        let client = h.makeService(peer: peer)
+        try await client.launch()
+
+        let id = NoteID()
+        let audioURL = h.files.audioURL(for: id)
+        try writeAudioFixture(to: audioURL)
+        _ = try await h.store.saveFinalized(.init(id: id, recordingSessionID: .init(), title: "Watch Note",
+            titleSource: .timestamp, createdAt: h.clock.now, duration: 1, source: .appleWatch,
+            captureOutcome: .completed, requiresReview: false, audioURL: audioURL))
+        let sent = expectation(description: "The merged Receipt is visible before peer transport completes")
+        let events = client.events()
+        let observer = Task {
+            for await event in events where event.note?.id == id && event.note?.status == .sent {
+                sent.fulfill()
+                break
+            }
+        }
+        defer { observer.cancel() }
+        let blocked = expectation(description: "Peer flush is suspended at its configuration lookup")
+        await credentials.suspendReads(entered: blocked)
+        transport.connect()
+        let receipt = Receipt(attemptID: .init(), noteID: id, receivedAt: h.clock.now, statusCode: 204)
+        let receive = Task { try await client.receivePeer(.message(.init(payload: .receipt(receipt)))) }
+        await fulfillment(of: [blocked], timeout: 2)
+
+        let recording = expectation(description: "Capture starts while peer flush is suspended")
+        let capture = Task {
+            _ = try await client.startRecording(source: .iphone)
+            recording.fulfill()
+        }
+        await fulfillment(of: [sent, recording], timeout: 2)
+        await credentials.resumeReads()
+        try await receive.value
+        try await capture.value
+        try await client.discardRecording()
+    }
+
     func testPeerReceiptAppliesImmediateRetentionToExistingLocalAudio() async throws {
         let h = try WhimFacadeHarness(); defer { h.remove() }
         let merge = try ConnectivityMergeService(store: h.store, files: h.files, databaseURL: h.databaseURL,
@@ -1555,6 +2517,48 @@ final class CrossDeviceRaceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: audio.url.path))
         let history = try await client.listNotes(filter: .sent)
         XCTAssertEqual(history.first?.hasLocalAudio, false)
+    }
+
+    func testCaptureCanStartAndStopDuringIncomingWatchAudioValidation() async throws {
+        let h = try WhimFacadeHarness()
+        defer { h.remove() }
+        let fixture = h.root.appendingPathComponent("incoming.m4a")
+        try writeAudioFixture(to: fixture)
+        let decoding = expectation(description: "The incoming Watch file is being decoded")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let files = CountingAudioValidationFiles(base: h.files, validationURL: fixture, beforeValidation: {
+            decoding.fulfill()
+            release.wait()
+        })
+        let peer = try ConnectivityMergeService(store: h.store, files: files, databaseURL: h.databaseURL,
+            root: h.root.appendingPathComponent("Peer"), device: .iphone, credentials: h.credentials)
+        let permissions = SuspendedOptionalPermissions()
+        await permissions.release()
+        let client = h.makeService(permissions: permissions, peer: peer)
+        let id = NoteID()
+        let metadata = ConnectivityEnvelope(payload: .noteMetadata(.init(id: id, recordingSessionID: .init(),
+            title: "Watch Note", titleSource: .timestamp, createdAt: h.clock.now, duration: 1,
+            source: .appleWatch, captureOutcome: .completed, requiresReview: false)))
+        try await client.receivePeer(.message(metadata))
+        let transfer = Task { try await client.receivePeer(.file(fixture, metadata)) }
+        await fulfillment(of: [decoding], timeout: 2)
+
+        let finished = expectation(description: "Record and Stop complete during transfer validation")
+        let capture = Task {
+            _ = try await client.startRecording(source: .iphone)
+            let note = try await client.stopRecording()
+            finished.fulfill()
+            return note
+        }
+        await fulfillment(of: [finished], timeout: 1)
+        release.signal()
+
+        let captured = try await capture.value
+        XCTAssertNotNil(captured)
+        try await transfer.value
+        let imported = try await client.note(id: id)
+        XCTAssertEqual(imported?.hasLocalAudio, true)
     }
 
     func testImmediateRetentionWaitsForImportedWatchTitle() async throws {
@@ -1767,6 +2771,28 @@ private final class RetentionPeerTransport: PeerTransport, @unchecked Sendable {
 private actor FacadeBackgroundScheduler: BackgroundScheduling {
     private(set) var request: BackgroundWork?
     func replace(with work: BackgroundWork?) { request = work }
+}
+
+private actor SuspendedBackgroundScheduler: BackgroundScheduling {
+    private let entered: XCTestExpectation
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    init(entered: XCTestExpectation) { self.entered = entered }
+
+    func replace(with work: BackgroundWork?) async {
+        guard !released else { return }
+        await withCheckedContinuation {
+            continuation = $0
+            entered.fulfill()
+        }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
 }
 
 private actor FacadeNotificationProbe: DeliveryNotificationAdapter {
