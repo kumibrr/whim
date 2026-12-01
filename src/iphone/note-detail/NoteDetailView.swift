@@ -6,8 +6,9 @@ struct NoteDetailView: View {
     @State private var model: NoteDetailModel
     @State private var confirm = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     init(root: IPhoneModel, noteID: NoteID) {
-        self.root = root; _model = State(initialValue: NoteDetailModel(client: root.client, noteID: noteID))
+        self.root = root; _model = State(initialValue: root.makeNoteDetail(noteID))
     }
     var body: some View {
         WhimContent {
@@ -78,6 +79,8 @@ struct NoteDetailView: View {
                         Text("Configuration Revision: \(attempt.configurationRevisionID)").foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }
+            } else if let preview = model.preview {
+                NoteRowView(note: preview, waveform: nil, playback: nil, open: nil, retry: nil, togglePlayback: nil)
             } else {
                 Text("This Note is unavailable.")
                 Button("Return to timeline") { dismiss() }
@@ -115,11 +118,11 @@ struct NoteDetailView: View {
                 Text("This may be the only local copy. Deleting cannot revoke delivery already accepted by your server.")
             }
             .task(id: model.note?.hasLocalAudio) { await model.loadWaveform() }
-            .task(id: root.revision) { await model.refresh() }
-            .task {
-                while !Task.isCancelled {
-                    await model.refresh()
+            .task(id: phase) { if phase == .active { await model.observe() } }
+            .task(id: phase == .active && model.isPlaying) {
+                while phase == .active && model.isPlaying && !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { break }
+                    await model.refreshPlayback()
                 }
             }
             .onDisappear { Task { await model.stopPlayback() } }

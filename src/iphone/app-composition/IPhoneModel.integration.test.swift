@@ -1,8 +1,201 @@
+import Observation
 import XCTest
 import WhimCore
 @testable import WhimIPhone
 
 @MainActor final class IPhoneModelIntegrationTests: XCTestCase {
+    func testRecordAfterClosingHistoryDoesNotWaitForInlinePlay() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let playStarted = expectation(description: "The inline Play command is pending")
+        let playGate = AsyncStream<Void>.makeStream()
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()), beforePlayStarts: { _ in
+            playStarted.fulfill()
+            // Hold the boundary even when the caller cancels an already-running request.
+            await Task.detached { for await _ in playGate.stream {} }.value
+        })
+        defer { playGate.continuation.finish(); client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        await model.startRecording()
+        await model.stopRecording()
+        let id = try XCTUnwrap(model.notes.first?.id)
+        model.openHistory()
+        let playing = Task { await model.playInline(id) }
+        await fulfillment(of: [playStarted], timeout: 1)
+        // A foreground refresh can observe an idle player before the requested audio opens.
+        await model.refreshInlinePlayback()
+        let closing = Task { await model.closeHistory() }
+        for _ in 0..<100 where model.isHistoryPresented { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.isHistoryPresented)
+
+        let started = expectation(description: "Record is ready without waiting for inline Play")
+        let capture = Task {
+            await model.startRecording()
+            XCTAssertNotNil(model.recording)
+            started.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 1)
+        if model.recording != nil { await model.discardRecording() }
+        playGate.continuation.finish()
+        await playing.value
+        await closing.value
+        await capture.value
+        XCTAssertNil(model.playback)
+        let player = await client.playbackSnapshot()
+        XCTAssertNil(player)
+        if model.recording != nil { await model.discardRecording() }
+    }
+
+    func testSecondInlinePlayStartsWhileFirstNoteIsStillOpening() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let first = NoteID(), second = NoteID()
+        for id in [first, second] {
+            let url = harness.files.audioURL(for: id)
+            try writeAudioFixture(to: url)
+            _ = try await harness.store.saveFinalized(.init(id: id, recordingSessionID: .init(), title: "Note",
+                titleSource: .timestamp, createdAt: Date(), duration: 2, source: .iphone,
+                captureOutcome: .completed, requiresReview: false, audioURL: url))
+        }
+        let opening = expectation(description: "The first Note is still opening")
+        let gate = AsyncStream<Void>.makeStream()
+        let client = DeferredRecordingEventsClient(base: harness.makeService(playback: FacadePlayback(),
+            permissions: GrantedPermissions()), beforePlayStarts: { id in
+                guard id == first else { return }
+                opening.fulfill()
+                await Task.detached { for await _ in gate.stream {} }.value
+            })
+        defer { gate.continuation.finish(); client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        model.openHistory()
+        let slow = Task { await model.playInline(first) }
+        await fulfillment(of: [opening], timeout: 1)
+
+        let switched = expectation(description: "The second Note starts without waiting for the first")
+        let fast = Task {
+            await model.playInline(second)
+            XCTAssertEqual(model.playback?.noteID, second.rawValue.uuidString.lowercased())
+            switched.fulfill()
+        }
+        await fulfillment(of: [switched], timeout: 1)
+        gate.continuation.finish()
+        await slow.value
+        await fast.value
+        let playback = await client.playbackSnapshot()
+        XCTAssertEqual(playback?.noteID, second.rawValue.uuidString.lowercased())
+        await model.closeHistory()
+    }
+
+    func testSupersedingQueuedInlinePlayStillWaitsForPlayerCleanup() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let player = NavigationPlayback()
+        let client = harness.makeService(playback: player, permissions: GrantedPermissions())
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        await model.startRecording(); await model.stopRecording()
+        let first = try XCTUnwrap(model.notes.first?.id)
+        await model.startRecording(); await model.stopRecording()
+        let second = try XCTUnwrap(model.notes.first { $0.id != first }?.id)
+        model.openHistory()
+        await model.playInline(first)
+        await player.arm()
+        let stop = Task { await model.stopInlinePlayback() }
+        await player.waitUntilHeld()
+
+        let firstQueued = Task { await model.playInline(first) }
+        await Task.yield()
+        let earlyPlay = expectation(description: "Replacement must wait for the pending Stop")
+        earlyPlay.isInverted = true
+        let replacement = Task {
+            await model.playInline(second)
+            earlyPlay.fulfill()
+        }
+        await fulfillment(of: [earlyPlay], timeout: 0.2)
+        await player.release()
+        await stop.value
+        await firstQueued.value
+        await replacement.value
+        XCTAssertEqual(model.playback?.noteID, second.rawValue.uuidString.lowercased())
+        await model.closeHistory()
+    }
+
+    func testStartingFromIdleStopsPlayerOnlyAtTheCaptureBoundary() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let playback = NavigationPlayback()
+        let model = IPhoneModel(client: harness.makeService(playback: playback, permissions: GrantedPermissions()))
+        await model.start()
+        defer { model.stop() }
+
+        await model.startRecording()
+        let stops = await playback.stopCount
+        XCTAssertNotNil(model.recording)
+        XCTAssertEqual(stops, 1, "Only capture should stop the player when no inline playback is active")
+        await model.discardRecording()
+    }
+
+    func testMatchingRecordingStartedEventAvoidsAnExtraActiveSessionRead() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let result = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "The service has started capture and published the Start event")
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()),
+            beforeStartReturns: {
+                started.fulfill()
+                var values = result.stream.makeAsyncIterator()
+                _ = await values.next()
+            })
+        defer { client.cancel(); result.continuation.finish() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+
+        let reads = client.activeRecordingReadCount
+        let starting = Task { await model.startRecording() }
+        await fulfillment(of: [started], timeout: 10)
+        for _ in 0..<200 where model.recording == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let eventRecording = model.recording
+        XCTAssertNotNil(eventRecording, "The presentation must consume the Start event before the command returns")
+        result.continuation.finish()
+        await starting.value
+
+        XCTAssertEqual(model.recording, eventRecording)
+        XCTAssertEqual(client.activeRecordingReadCount, reads)
+        await model.discardRecording()
+    }
+
+    func testExternalDiscardWinsOverDelayedStartResult() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let result = AsyncStream<Void>.makeStream()
+        let started = expectation(description: "The service has started capture")
+        let service = harness.makeService(permissions: GrantedPermissions())
+        let client = DeferredRecordingEventsClient(base: service, beforeStartReturns: {
+            started.fulfill()
+            var values = result.stream.makeAsyncIterator()
+            _ = await values.next()
+        })
+        defer { client.cancel(); result.continuation.finish() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+
+        let starting = Task { await model.startRecording() }
+        await fulfillment(of: [started], timeout: 10)
+        try await service.discardRecording()
+        for _ in 0..<200 where model.feedback != "Recording discarded" { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.feedback, "Recording discarded")
+        result.continuation.finish()
+        await starting.value
+
+        XCTAssertNil(model.recording)
+        XCTAssertTrue(model.canBrowse)
+    }
+
     func testDelayedStopEventPreservesCompletedSaveFeedback() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }
@@ -23,6 +216,28 @@ import WhimCore
         }
         XCTAssertGreaterThanOrEqual(model.revision, expectedRevision, "Consume the held native events before checking feedback")
         XCTAssertEqual(model.feedback, "Note saved", "A late Stop event must preserve the command's confirmed save")
+    }
+
+    func testExternalStopUsesConfirmedNoteWithoutReadingItsDetail() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()))
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        await model.startRecording()
+        XCTAssertNotNil(model.recording)
+
+        let stopped = try await client.stopRecording()
+        let saved = try XCTUnwrap(stopped)
+        for _ in 0..<200 where model.feedback != "Note saved" || !model.notes.contains(where: { $0.id == saved.id }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.feedback, "Note saved")
+        XCTAssertTrue(model.notes.contains(where: { $0.id == saved.id }))
+        for _ in 0..<20 where client.noteDetailReadCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(client.noteDetailReadCount, 0, "The Stop event already confirms the durable Note")
     }
 
     func testRecordAndStopFinishBeforeInitialStartupProjection() async throws {
@@ -49,6 +264,80 @@ import WhimCore
         await capture.value
         await starting.value
         model.stop()
+    }
+
+    func testColdHistoryDefersFullSnapshotUntilOpened() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        var savedIDs: [NoteID] = []
+        for offset in 0..<40 {
+            let id = NoteID()
+            let recording = FinalizedRecording(id: id, recordingSessionID: RecordingSessionID(),
+                title: "Note \(offset)", titleSource: .timestamp, createdAt: Date(timeIntervalSince1970: Double(1_000 + offset)),
+                duration: 1, source: .iphone, captureOutcome: .completed, requiresReview: false,
+                audioURL: harness.files.audioURL(for: id))
+            _ = try await harness.store.saveFinalized(recording)
+            savedIDs.append(id)
+        }
+        let history = SuspendedHistorySnapshot()
+        let onboarding = TestOnboarding()
+        await onboarding.complete()
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions(), onboarding: onboarding),
+            beforeHistoryRead: { await history.wait() })
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client, onboardingCompletedHint: true)
+        defer { model.stop() }
+        let started = expectation(description: "Startup finishes without reading the full library")
+        let starting = Task { await model.start(); started.fulfill() }
+        await fulfillment(of: [started], timeout: 1)
+        for _ in 0..<200 where client.historyReadCount < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(model.isHistoryPresented)
+        XCTAssertEqual(client.fullHistoryReadCount, 0, "Launch and recovery only need the newest Notes")
+
+        model.openHistory()
+        for _ in 0..<200 where client.fullHistoryReadCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+
+        XCTAssertTrue(model.isHistoryPresented)
+        XCTAssertEqual(model.notes.first?.id, savedIDs.last)
+        XCTAssertLessThan(model.notes.count, savedIDs.count)
+        XCTAssertEqual(client.fullHistoryReadCount, 1)
+        await history.release()
+        await starting.value
+        for _ in 0..<200 where model.notes.count < savedIDs.count { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.notes.map(\.id), Array(savedIDs.reversed()))
+
+        await model.closeHistory()
+        await model.refresh()
+        XCTAssertEqual(client.fullHistoryReadCount, 1, "A refresh with History closed only loads the newest Notes")
+    }
+
+    func testOpeningHistoryShowsSavedNotesBeforeInitialStartupProjection() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(FinalizedRecording(id: id, recordingSessionID: RecordingSessionID(),
+            title: "Saved Note", titleSource: .timestamp, createdAt: Date(), duration: 1, source: .iphone,
+            captureOutcome: .completed, requiresReview: false, audioURL: url))
+        let onboarding = SuspendedPresentationOnboarding()
+        let model = IPhoneModel(client: harness.makeService(permissions: GrantedPermissions(), onboarding: onboarding),
+            onboardingCompletedHint: true)
+        defer { model.stop() }
+        let starting = Task { await model.start() }
+        await onboarding.waitUntilRead()
+
+        model.openHistory()
+        if model.notes.isEmpty {
+            let loaded = expectation(description: "Saved Notes appear while startup status is pending")
+            _ = withObservationTracking { model.notes } onChange: { loaded.fulfill() }
+            await fulfillment(of: [loaded], timeout: 1)
+        }
+        XCTAssertTrue(model.isHistoryPresented)
+        XCTAssertEqual(model.notes.map(\.id), [id])
+
+        await onboarding.release()
+        await starting.value
     }
 
     func testStorageFullDiscoveredAfterStartStopsAndPreservesRecording() async throws {
@@ -445,6 +734,110 @@ import WhimCore
         XCTAssertEqual(removed, .unavailable)
     }
 
+    func testSettingsEventKeepsHistorySnapshotUnlessAnEventWasMissed() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()))
+        client.holdEvents()
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        for _ in 0..<200 where client.historyReadCount < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(client.historyReadCount, 2, "Initial load and recovery refresh must have issued their reads")
+        XCTAssertNotEqual(model.settings?.preferences.retentionPolicy, .never)
+
+        await harness.preferences.save(.init(retentionPolicy: .never, transcriptionEnabled: true, transcriptionLocaleIdentifier: nil))
+        client.emit(.init(sequence: 1, type: .settingsChanged))
+        for _ in 0..<200 where model.settings?.preferences.retentionPolicy != .never || model.isRefreshing {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.settings?.preferences.retentionPolicy, .never)
+        XCTAssertEqual(client.historyReadCount, 2, "A settings-only event must leave History alone")
+
+        let id = NoteID()
+        _ = try await harness.store.saveFinalized(FinalizedRecording(id: id, recordingSessionID: RecordingSessionID(),
+            title: "Note from the missing event", titleSource: .timestamp, createdAt: Date(), duration: 1, source: .iphone,
+            captureOutcome: .completed, requiresReview: false, audioURL: harness.files.audioURL(for: id)))
+        client.emit(.init(sequence: 3, type: .settingsChanged))
+        for _ in 0..<200 where model.notes.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.notes.map(\.id), [id], "A missed event still triggers a full snapshot")
+    }
+
+    func testHistoryIgnoresDuplicateNoteUpdatesAndKeepsLocalWaveformUntilExpiry() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID()
+        let url = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: url)
+        _ = try await harness.store.saveFinalized(FinalizedRecording(id: id, recordingSessionID: RecordingSessionID(),
+            title: "Saved Note", titleSource: .timestamp, createdAt: Date(), duration: 1, source: .iphone,
+            captureOutcome: .completed, requiresReview: false, audioURL: url))
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()),
+            stopped: XCTestExpectation(description: "No Stop commands in this fixture"))
+        client.holdEvents()
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        let original = try XCTUnwrap(model.notes.first)
+        await model.loadWaveform(id)
+        let waveform = try XCTUnwrap(model.waveforms[id])
+        guard case .samples = waveform else { return XCTFail("Expected a cached waveform") }
+
+        let invalidated = expectation(description: "A duplicate event leaves the observed History unchanged")
+        invalidated.isInverted = true
+        withObservationTracking { _ = model.notes } onChange: { invalidated.fulfill() }
+        let revision = model.revision
+        client.emit(.init(sequence: 1, type: .noteChanged, note: original))
+        await fulfillment(of: [invalidated], timeout: 0.1)
+        XCTAssertGreaterThan(model.revision, revision, "Consume the duplicate before checking for invalidation")
+
+        try await harness.store.updateTitle(noteID: id, title: "Updated Note", source: .timestamp)
+        let updated = try await harness.store.note(id: id)
+        client.emit(.init(sequence: 2, type: .noteChanged, note: NoteProjection(note: try XCTUnwrap(updated))))
+        for _ in 0..<100 where model.notes.first?.title != "Updated Note" { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.notes.first?.title, "Updated Note")
+        XCTAssertEqual(model.waveforms[id], waveform)
+
+        _ = try await harness.store.apply(.receipt(.init(attemptID: AttemptID(), noteID: id,
+            receivedAt: Date(), statusCode: 204)), to: id)
+        let marked = try await harness.store.markAudioExpired(noteID: id, at: Date())
+        XCTAssertTrue(marked)
+        let expired = try await harness.store.note(id: id)
+        client.emit(.init(sequence: 3, type: .noteChanged, note: NoteProjection(note: try XCTUnwrap(expired))))
+        for _ in 0..<100 where model.notes.first?.hasLocalAudio == true { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.notes.first?.hasLocalAudio, false)
+        XCTAssertNil(model.waveforms[id])
+    }
+
+    func testHistoryInsertsIncomingNotesInTimelineOrder() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()),
+            stopped: XCTestExpectation(description: "No Stop commands in this fixture"))
+        client.holdEvents()
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+
+        let earlierID = NoteID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001")))
+        let laterID = NoteID(rawValue: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002")))
+        let newestID = NoteID()
+        let date = Date()
+        for (index, fixture) in [(laterID, date), (earlierID, date), (newestID, date.addingTimeInterval(1))].enumerated() {
+            let (id, createdAt) = fixture
+            let note = try await harness.store.saveFinalized(FinalizedRecording(id: id, recordingSessionID: RecordingSessionID(),
+                title: "Saved Note", titleSource: .timestamp, createdAt: createdAt, duration: 1, source: .iphone,
+                captureOutcome: .completed, requiresReview: false, audioURL: harness.files.audioURL(for: id)))
+            client.emit(.init(sequence: UInt64(index + 1), type: .noteChanged, note: NoteProjection(note: note)))
+        }
+        let expected = [newestID, earlierID, laterID]
+        for _ in 0..<100 where model.notes.map(\.id) != expected { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.notes.map(\.id), expected)
+    }
+
     func testClosingHistoryStopsInlinePlayback() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }
@@ -530,6 +923,198 @@ import WhimCore
         XCTAssertFalse(model.isHistoryPresented)
     }
 
+    func testOpeningNoteDoesNotWaitForOptionalSettings() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let permissions = SlowPresentationPermissions()
+        let client = harness.makeService(permissions: permissions)
+        _ = try await client.startRecording(source: .iphone)
+        let saved = try await client.stopRecording()
+        let note = try XCTUnwrap(saved)
+        let model = IPhoneModel(client: client)
+        let starting = Task { await model.start() }
+        await permissions.waitUntilBlocked()
+        model.openHistory()
+        let opened = expectation(description: "Note detail is available while optional settings are suspended")
+        let navigation = Task {
+            let mayNavigate = await model.prepareForNavigation()
+            XCTAssertTrue(mayNavigate)
+            let detail = NoteDetailModel(client: client, noteID: note.id)
+            await detail.refresh()
+            XCTAssertEqual(detail.note?.id, note.id.rawValue.uuidString.lowercased())
+            opened.fulfill()
+        }
+        await fulfillment(of: [opened], timeout: 2)
+        await permissions.release()
+        await navigation.value
+        await starting.value
+        model.stop()
+    }
+
+    func testOpeningSettingsDoesNotWaitForAnExistingFullRefresh() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let playback = GatedPlayback()
+        let model = IPhoneModel(client: harness.makeService(playback: playback, permissions: GrantedPermissions()))
+        await model.start()
+        defer { model.stop() }
+        await playback.arm()
+        let refreshing = Task { await model.refresh() }
+        await playback.waitForSnapshot(1)
+
+        let opened = expectation(description: "Settings opens while the full refresh is suspended")
+        let navigation = Task {
+            let mayNavigate = await model.prepareForNavigation(requiresSettings: true)
+            XCTAssertTrue(mayNavigate)
+            XCTAssertNotNil(model.settings)
+            opened.fulfill()
+        }
+        await fulfillment(of: [opened], timeout: 2)
+        await playback.release(1)
+        await navigation.value
+        await refreshing.value
+    }
+
+    func testFirstSettingsOpeningLoadsItsProjectionWithoutWaitingForPlaybackSnapshot() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let playback = GatedPlayback()
+        let model = IPhoneModel(client: harness.makeService(playback: playback, permissions: GrantedPermissions()))
+        defer { model.stop() }
+        await playback.arm()
+
+        let opened = expectation(description: "Settings loads independently of the playback snapshot")
+        let navigation = Task {
+            let mayNavigate = await model.prepareForNavigation(requiresSettings: true)
+            XCTAssertTrue(mayNavigate)
+            XCTAssertEqual(model.settings?.preferences, .default)
+            opened.fulfill()
+        }
+        await fulfillment(of: [opened], timeout: 2)
+        await playback.release(1)
+        await navigation.value
+    }
+
+    func testWarmSettingsOpensWhileSystemStatusRefreshIsSuspended() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let permissions = SlowPresentationPermissions()
+        await permissions.release()
+        let model = IPhoneModel(client: harness.makeService(permissions: permissions))
+        await model.start()
+        defer { model.stop() }
+        XCTAssertNotNil(model.settings)
+        await permissions.holdNotifications()
+
+        let opened = expectation(description: "Settings opens with its last projection")
+        let navigation = Task {
+            let mayNavigate = await model.prepareForNavigation(requiresSettings: true)
+            XCTAssertTrue(mayNavigate)
+            opened.fulfill()
+        }
+        await permissions.waitUntilBlocked()
+        await fulfillment(of: [opened], timeout: 1)
+        XCTAssertEqual(model.settings?.permissions.notifications, .granted)
+        XCTAssertNil(model.settingsForEditing)
+        await permissions.release(.denied)
+        await navigation.value
+        for _ in 0..<100 where model.settingsForEditing == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.settings?.permissions.notifications, .denied)
+        XCTAssertEqual(model.settingsForEditing?.permissions.notifications, .denied)
+    }
+
+    func testWebhookTestFailureUpdatesTheErrorLogWithoutReloadingHistory() async throws {
+        let harness = try WhimFacadeHarness(responses: [HTTPResponse(statusCode: 422)])
+        defer { harness.remove() }
+        try writeAudioFixture(to: harness.root.appendingPathComponent("test.m4a"))
+        _ = try await harness.configuration.save(.init(endpoint: "https://example.com/whim"))
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()))
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        for _ in 0..<100 where client.historyReadCount < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        let historyReads = client.historyReadCount
+        let changed = expectation(description: "The error log can refresh after the failed test")
+        withObservationTracking { _ = model.revision } onChange: { changed.fulfill() }
+
+        let editor = WebhookEditor(client: client)
+        await editor.test()
+        XCTAssertTrue(editor.message?.contains("HTTP 422") == true)
+        await fulfillment(of: [changed], timeout: 1)
+
+        let log = WebhookErrorLog(client: client.base)
+        await log.refresh()
+        XCTAssertEqual(log.entries.map(\.status), ["HTTP 422"])
+        XCTAssertEqual(client.historyReadCount, historyReads)
+    }
+
+    func testOnboardingWebhookSaveRefreshesSettingsWithoutReloadingHistory() async throws {
+        let harness = try WhimFacadeHarness(); defer { harness.remove() }
+        let client = DeferredRecordingEventsClient(base: harness.makeService(permissions: GrantedPermissions()))
+        defer { client.cancel() }
+        let model = IPhoneModel(client: client)
+        await model.start()
+        defer { model.stop() }
+        XCTAssertNotNil(model.settings)
+        XCTAssertNil(model.settings?.webhook)
+        // Wait for the startup maintenance pass to request its History snapshot.
+        for _ in 0..<100 where client.historyReadCount < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        let historyReads = client.historyReadCount
+        let refreshed = expectation(description: "Saving the webhook refreshes Settings")
+        withObservationTracking { _ = model.settings } onChange: { refreshed.fulfill() }
+
+        let editor = WebhookEditor(client: client)
+        editor.endpoint = "https://example.com/onboarding"
+        await editor.saveIfNeeded()
+
+        XCTAssertNil(editor.error)
+        await fulfillment(of: [refreshed], timeout: 1)
+        XCTAssertEqual(model.settings?.webhook?.destination.path, "/onboarding")
+        XCTAssertEqual(client.historyReadCount, historyReads)
+    }
+
+    func testRepeatedHistoryDismissalDoesNotCancelPendingSettingsNavigation() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let permissions = SlowPresentationPermissions()
+        let model = IPhoneModel(client: harness.makeService(permissions: permissions))
+        await model.refreshCapture()
+        model.openHistory()
+        await model.closeHistory()
+
+        let navigation = Task { await model.prepareForNavigation(requiresSettings: true) }
+        await permissions.waitUntilBlocked()
+        await model.closeHistory()
+        await permissions.release()
+
+        let mayNavigate = await navigation.value
+        XCTAssertTrue(mayNavigate)
+        XCTAssertNotNil(model.settings)
+        XCTAssertFalse(model.isHistoryPresented)
+    }
+
+    func testIdleNavigationAndHistoryDismissalDoNotStopThePlayer() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let playback = NavigationPlayback()
+        let model = IPhoneModel(client: harness.makeService(playback: playback, permissions: GrantedPermissions()))
+        await model.start()
+        defer { model.stop() }
+
+        let settingsOpened = await model.prepareForNavigation(requiresSettings: true)
+        model.openHistory()
+        let detailOpened = await model.prepareForNavigation()
+        await model.closeHistory()
+
+        XCTAssertTrue(settingsOpened)
+        XCTAssertTrue(detailOpened)
+        let stops = await playback.stopCount
+        XCTAssertEqual(stops, 0, "Idle navigation has no player cleanup to wait for")
+    }
+
     func testNavigationCannotReappearAfterRecordingStartsDuringPlayerCleanup() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }
@@ -538,6 +1123,10 @@ import WhimCore
         let model = IPhoneModel(client: client)
         await model.start()
         defer { model.stop() }
+        await model.startRecording(); await model.stopRecording()
+        let note = try XCTUnwrap(model.notes.first)
+        model.openHistory()
+        await model.playInline(note.id)
         await playback.arm()
         let navigation = Task { await model.prepareForNavigation() }
         await playback.waitUntilHeld()
@@ -557,6 +1146,10 @@ import WhimCore
         let model = IPhoneModel(client: client)
         await model.start()
         defer { model.stop() }
+        await model.startRecording(); await model.stopRecording()
+        let note = try XCTUnwrap(model.notes.first)
+        model.openHistory()
+        await model.playInline(note.id)
         await playback.arm()
         let navigation = Task { await model.prepareForNavigation() }
         await playback.waitUntilHeld()
@@ -848,6 +1441,20 @@ actor GrantedPermissions: PermissionAdapter {
     }
 }
 
+private actor SuspendedHistorySnapshot {
+    private var released = false
+    private var reads: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { reads.append($0) }
+    }
+    func release() {
+        released = true
+        reads.forEach { $0.resume() }
+        reads = []
+    }
+}
+
 private actor SuspendedPresentationOnboarding: OnboardingStoring {
     private var released = false
     private var reads: [CheckedContinuation<Void, Never>] = []
@@ -877,6 +1484,7 @@ private final class OneStorageFailure: @unchecked Sendable {
 }
 
 private actor SlowPresentationPermissions: PermissionAdapter {
+    private var notificationStatus: PermissionStatus = .granted
     private let blockFirstMicrophone: Bool
     private var microphoneReads = 0
     private var microphoneContinuation: CheckedContinuation<Void, Never>?
@@ -903,13 +1511,19 @@ private actor SlowPresentationPermissions: PermissionAdapter {
         if kind == .notifications, !released {
             await withCheckedContinuation { continuation = $0; waiters.forEach { $0.resume() }; waiters = [] }
         }
-        return .granted
+        return kind == .notifications ? notificationStatus : .granted
     }
     func waitUntilBlocked() async {
         if continuation != nil { return }
         await withCheckedContinuation { waiters.append($0) }
     }
-    func release() { released = true; continuation?.resume(); continuation = nil }
+    func release(_ status: PermissionStatus = .granted) {
+        notificationStatus = status
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+    func holdNotifications() { released = false }
     func request(_ kind: PermissionKind) async throws -> PermissionStatus { .granted }
     func openSettings() {}
 }

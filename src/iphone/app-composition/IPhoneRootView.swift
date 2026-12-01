@@ -28,7 +28,13 @@ struct IPhoneRootView: View {
                 switch route {
                 case .settings: if let settings = model.settings { PreferencesView(model: model, settings: settings) }
                 case .settingsSection(let section):
-                    if let settings = model.settings { SettingsSectionView(model: model, settings: settings, section: section) }
+                    if let settings = section.isEditable ? model.settingsForEditing : model.settings {
+                        SettingsSectionView(model: model, settings: settings, section: section)
+                    } else {
+                        ProgressView("Loading settings…")
+                            .navigationTitle(section.title)
+                            .toolbar(.visible, for: .navigationBar)
+                    }
                 case .note(let id): NoteDetailView(root: model, noteID: id)
                 }
             }.toolbar(.hidden, for: .navigationBar)
@@ -66,8 +72,8 @@ struct IPhoneRootView: View {
                     }
                 }
                 #endif
-                guard await model.prepareForNavigation() else { return }
                 let parts = ([url.host].compactMap { $0 } + url.pathComponents.filter { $0 != "/" })
+                guard await model.prepareForNavigation(requiresSettings: parts.first == "settings") else { return }
                 if parts.first == "settings" {
                     path = [.settings] + (parts.dropFirst().first.flatMap(SettingsSection.init(rawValue:)).map { [.settingsSection($0)] } ?? [])
                 }
@@ -110,9 +116,9 @@ struct IPhoneRootView: View {
                         .transition(.identity)
                 } else {
                     CaptureHomeView(model: model, glassNamespace: captureGlassNamespace, failureNamespace: failureNamespace, reviewPermissions: {
-                        Task { if await model.prepareForNavigation() { path = [.settings, .settingsSection(.permissions)] } }
+                        Task { if await model.prepareForNavigation(requiresSettings: true) { path = [.settings, .settingsSection(.permissions)] } }
                     }) {
-                        Task { if await model.prepareForNavigation() { path.append(.settings) } }
+                        Task { if await model.prepareForNavigation(requiresSettings: true) { path.append(.settings) } }
                     }
                     .transition(.identity)
                 }
@@ -128,7 +134,7 @@ struct IPhoneRootView: View {
     private func openWebhookSettings() {
         Task {
             await model.closeHistory()
-            if await model.prepareForNavigation() { path = [.settings, .settingsSection(.webhook)] }
+            if await model.prepareForNavigation(requiresSettings: true) { path = [.settings, .settingsSection(.webhook)] }
         }
     }
 }

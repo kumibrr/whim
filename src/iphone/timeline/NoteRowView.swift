@@ -34,7 +34,7 @@ struct NoteRowView: View {
     var playbackFailure: String? = nil
     let open: (() -> Void)?
     let retry: (() -> Void)?
-    let togglePlayback: () -> Void
+    let togglePlayback: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
     private var synchronizationFailed: Bool { note.audioSynchronization?.status == .failed }
     private var status: String {
@@ -103,17 +103,21 @@ struct NoteRowView: View {
                 .font(.caption2).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
         }.frame(maxWidth: .infinity, minHeight: 48, alignment: .leading).contentShape(Rectangle())
     }
-    private var player: some View {
-        Button(action: togglePlayback) {
-            HStack(spacing: 8) {
-                Image(systemName: isPlaying ? "stop.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .medium)).frame(width: 20)
-                NoteWaveformView(waveform: waveform, progress: progress).frame(height: 32)
-            }.frame(minHeight: 48).contentShape(Rectangle()).opacity(note.hasLocalAudio ? 1 : 0.35)
-        }.buttonStyle(.plain).disabled(!note.hasLocalAudio)
-            .accessibilityLabel("\(isPlaying ? "Stop playback of" : "Play") \(note.title)")
-            .accessibilityValue(isPlaying ? "\(TimelineFormat.duration(seconds: playback?.elapsedSeconds ?? 0)) of \(TimelineFormat.duration(seconds: note.cardDuration))" : "")
-            .accessibilityIdentifier("note-\(isPlaying ? "stop" : "play")-\(id)")
+    @ViewBuilder private var player: some View {
+        if let togglePlayback {
+            Button(action: togglePlayback) {
+                HStack(spacing: 8) {
+                    Image(systemName: isPlaying ? "stop.fill" : "play.fill")
+                        .font(.system(size: 15, weight: .medium)).frame(width: 20)
+                    NoteWaveformView(waveform: waveform, progress: progress).frame(height: 32)
+                }.frame(minHeight: 48).contentShape(Rectangle()).opacity(note.hasLocalAudio ? 1 : 0.35)
+            }.buttonStyle(.plain).disabled(!note.hasLocalAudio)
+                .accessibilityLabel("\(isPlaying ? "Stop playback of" : "Play") \(note.title)")
+                .accessibilityValue(isPlaying ? "\(TimelineFormat.duration(seconds: playback?.elapsedSeconds ?? 0)) of \(TimelineFormat.duration(seconds: note.cardDuration))" : "")
+                .accessibilityIdentifier("note-\(isPlaying ? "stop" : "play")-\(id)")
+        } else {
+            ProgressView().frame(minHeight: 48).accessibilityLabel("Loading Note details")
+        }
     }
 }
 

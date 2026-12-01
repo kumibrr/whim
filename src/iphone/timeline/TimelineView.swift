@@ -7,13 +7,14 @@ struct TimelineView: View {
     var open: (NoteID) -> Void
     @State private var filter = "All"
     private var visible: [NoteProjection] {
-        model.notes.filter { note in
-            guard let selected = NoteFilter(rawValue: filter.lowercased()) else { return true }
-            return note.matches(selected)
+        guard let selected = NoteFilter(rawValue: filter.lowercased()), selected != .all else { return model.notes }
+        return model.notes.filter { note in
+            note.matches(selected)
                 || (selected == .queued && [.queued, .setupRequired, .sending].contains(note.status))
         }
     }
     var body: some View {
+        let visible = self.visible
         WhimContent {
             ViewThatFits(in: .horizontal) {
                 HStack { filters }
@@ -27,6 +28,8 @@ struct TimelineView: View {
             if visible.isEmpty {
                 if model.historyError != nil {
                     Text("History is unavailable. Retry loading your saved Notes.").foregroundStyle(.secondary)
+                } else if model.isLoadingHistory {
+                    ProgressView("Loading Notes…")
                 } else {
                     Text("No Notes here yet. Capture a thought.").foregroundStyle(.secondary)
                 }

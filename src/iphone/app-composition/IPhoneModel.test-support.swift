@@ -9,15 +9,30 @@ import GRDB
 /// Real commands and persistence, with controlled delivery of the public event stream.
 final class DeferredRecordingEventsClient: WhimClient, @unchecked Sendable {
     let base: WhimService
-    private let stopped: XCTestExpectation
+    private let stopped: XCTestExpectation?
+    private let beforeStartReturns: @Sendable () async -> Void
+    private let beforeNoteRead: @Sendable () async -> Void
+    private let beforeHistoryRead: @Sendable () async -> Void
+    private let beforePlayStarts: @Sendable (NoteID) async -> Void
     private let pair = AsyncStream.makeStream(of: WhimEvent.self)
     private let lock = NSLock()
     private var holding = false
     private var pending: [WhimEvent] = []
+    private var detailReads = 0
+    private var activeRecordingReads = 0
+    private var historyReads = 0
+    private var fullHistoryReads = 0
     private var observation: Task<Void, Never>?
 
-    init(base: WhimService, stopped: XCTestExpectation) {
+    init(base: WhimService, stopped: XCTestExpectation? = nil, beforeNoteRead: @escaping @Sendable () async -> Void = {},
+         beforePlayStarts: @escaping @Sendable (NoteID) async -> Void = { _ in },
+         beforeStartReturns: @escaping @Sendable () async -> Void = {},
+         beforeHistoryRead: @escaping @Sendable () async -> Void = {}) {
         self.base = base; self.stopped = stopped
+        self.beforeStartReturns = beforeStartReturns
+        self.beforeNoteRead = beforeNoteRead
+        self.beforeHistoryRead = beforeHistoryRead
+        self.beforePlayStarts = beforePlayStarts
         let stream = base.events()
         observation = Task { [weak self] in
             for await event in stream {
@@ -40,25 +55,57 @@ final class DeferredRecordingEventsClient: WhimClient, @unchecked Sendable {
         lock.withLock {
             if holding {
                 pending.append(event)
-                if event.type == .recordingStopped { stopped.fulfill() }
+                if event.type == .recordingStopped { stopped?.fulfill() }
             } else { pair.continuation.yield(event) }
         }
     }
     func events() -> AsyncStream<WhimEvent> { pair.stream }
+    func emit(_ event: WhimEvent) { pair.continuation.yield(event) }
     func startup() async throws -> StartupProjection { try await base.startup() }
     func maintain() async throws { try await base.maintain() }
     func settings() async throws -> SettingsProjection { try await base.settings() }
-    func startRecording(source: CaptureSource) async throws -> RecordingProjection { try await base.startRecording(source: source) }
-    func activeRecording() async throws -> RecordingProjection? { try await base.activeRecording() }
+    func startRecording(source: CaptureSource) async throws -> RecordingProjection {
+        let value = try await base.startRecording(source: source)
+        await beforeStartReturns()
+        return value
+    }
+    var activeRecordingReadCount: Int { lock.withLock { activeRecordingReads } }
+    func activeRecording() async throws -> RecordingProjection? {
+        lock.withLock { activeRecordingReads += 1 }
+        return try await base.activeRecording()
+    }
     func stopRecording() async throws -> NoteProjection? { try await base.stopRecording() }
     func discardRecording() async throws { try await base.discardRecording() }
-    func listNotes(filter: NoteFilter) async throws -> [NoteProjection] { try await base.listNotes(filter: filter) }
-    func note(id: NoteID) async throws -> NoteDetailProjection? { try await base.note(id: id) }
+    var historyReadCount: Int { lock.withLock { historyReads } }
+    var fullHistoryReadCount: Int { lock.withLock { fullHistoryReads } }
+    func listNotes(filter: NoteFilter) async throws -> [NoteProjection] {
+        lock.withLock { historyReads += 1; fullHistoryReads += 1 }
+        await beforeHistoryRead()
+        return try await base.listNotes(filter: filter)
+    }
+    func recentNotes(limit: Int) async throws -> [NoteProjection] {
+        lock.withLock { historyReads += 1 }
+        return try await base.recentNotes(limit: limit)
+    }
+    func waveform(noteID: NoteID) async throws -> AudioWaveform { try await base.waveform(noteID: noteID) }
+    var noteDetailReadCount: Int { lock.withLock { detailReads } }
+    func note(id: NoteID) async throws -> NoteDetailProjection? {
+        lock.withLock { detailReads += 1 }
+        await beforeNoteRead()
+        return try await base.note(id: id)
+    }
+    func playNote(_ noteID: NoteID) async throws -> PlaybackProjection {
+        await beforePlayStarts(noteID)
+        return try await base.playNote(noteID)
+    }
+    func stopPlayback() async { await base.stopPlayback() }
+    func playbackSnapshot() async -> PlaybackProjection? { await base.playbackSnapshot() }
     func retry(noteID: NoteID) async throws { try await base.retry(noteID: noteID) }
     func retryAllFailed() async throws -> Int { try await base.retryAllFailed() }
     func sendRecovered(noteID: NoteID) async throws { try await base.sendRecovered(noteID: noteID) }
     func delete(noteID: NoteID) async throws { try await base.delete(noteID: noteID) }
     func updateWebhook(_ input: WebhookConfigurationInput) async throws -> ConfigurationUpdateResult { try await base.updateWebhook(input) }
+    func patchWebhook(_ patch: WebhookPatch) async throws -> ConfigurationUpdateResult { try await base.patchWebhook(patch) }
     func testWebhook() async throws -> ConfigurationTestResult { try await base.testWebhook() }
     func updatePreferences(_ input: PreferenceInput) async throws { try await base.updatePreferences(input) }
     func reset() async throws { try await base.reset() }
@@ -484,15 +531,21 @@ actor InlinePlaybackHardware: PlaybackAdapter {
 }
 
 actor NavigationPlayback: PlaybackAdapter {
+    private(set) var stopCount = 0
+    private var playing: PlaybackProjection?
     private var armed = false
     private var held: CheckedContinuation<Void, Never>?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     func play(noteID: NoteID, url: URL) -> PlaybackProjection {
-        .init(noteID: noteID, isPlaying: true, elapsedSeconds: 0, durationSeconds: 10)
+        let projection = PlaybackProjection(noteID: noteID, isPlaying: true, elapsedSeconds: 0, durationSeconds: 10)
+        playing = projection
+        return projection
     }
-    func snapshot() -> PlaybackProjection? { nil }
+    func snapshot() -> PlaybackProjection? { playing }
     func arm() { armed = true }
     func stop() async {
+        stopCount += 1
+        playing = nil
         guard armed else { return }
         armed = false
         await withCheckedContinuation { continuation in
