@@ -15,7 +15,8 @@ appId: app.whim.ios
     duration: 500
 - extendedWaitUntil:
     visible: Stop Whim Recording
-    timeout: 10000
+    # A cold simulator can start the activity before WidgetKit renders its view.
+    timeout: 30000
 - runFlow:
     when:
       visible: Allow

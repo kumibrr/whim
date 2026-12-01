@@ -1,4 +1,5 @@
 import AppIntents
+import Foundation
 import WhimCore
 
 struct StopWhimRecordingIntent: AudioRecordingIntent {
@@ -25,4 +26,26 @@ struct StopWhimRecordingIntent: AudioRecordingIntent {
 
 #if os(iOS)
 extension StopWhimRecordingIntent: LiveActivityIntent {}
+
+struct StopWhimRecordingActivityIntent: AudioRecordingIntent, LiveActivityIntent {
+    static let title: LocalizedStringResource = "Stop Whim Recording"
+    static var isDiscoverable: Bool { false }
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+    @Parameter(title: "Recording Session") var sessionID: String
+    @Dependency(default: WhimRuntime.shared) private var runtime: WhimRuntime
+
+    init() {}
+    init(sessionID: String, runtime: WhimRuntime = .shared) {
+        self.sessionID = sessionID
+        self.runtime = runtime
+    }
+
+    @MainActor func perform() async throws -> some IntentResult {
+        guard let id = UUID(uuidString: sessionID) else { return .result() }
+        let client = try await runtime.service()
+        _ = try await client.stopRecording(sessionID: RecordingSessionID(rawValue: id))
+        return .result()
+    }
+}
 #endif
