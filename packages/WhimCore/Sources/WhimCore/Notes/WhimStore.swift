@@ -8,8 +8,19 @@ public enum LeaseKind: String, Codable, Sendable {
 public protocol WhimStore: Sendable {
     func saveConfigurationTestError(_ error: WebhookErrorProjection) async throws
     func configurationTestErrors() async throws -> [WebhookErrorProjection]
+    func webhookErrors() async throws -> [WebhookErrorProjection]
     /// Persist intentional expiry before unlinking audio; never expires an unsent Note.
     func markAudioExpired(noteID: NoteID, at date: Date) async throws -> Bool
+    /// Record completion after the audio file has been removed and the directory has been synced.
+    func markAudioCleanupCompleted(noteID: NoteID) async throws
+    func retentionNoteIDs() async throws -> [NoteID]
+    func audioRecoveryNoteIDs() async throws -> [NoteID]
+    func localAudioState(noteID: NoteID) async throws -> (url: URL, expired: Bool, verifiedVersion: Data?)?
+    func cachedAudioWaveform(noteID: NoteID) async throws -> Data?
+    func recordCachedAudioWaveform(_ waveform: Data, noteID: NoteID) async throws
+    func recordVerifiedRecoveryAudio(_ versions: [NoteID: Data]) async throws
+    func audioSynchronizationNoteIDs() async throws -> [NoteID]
+    func outgoingPeerNoteIDs() async throws -> [NoteID]
     func latestConfigurationRevision() async throws -> ConfigurationRevision?
     func reset() async throws
     func recordLocalError(_ error: LocalAudioError, noteID: NoteID) async throws
@@ -26,8 +37,12 @@ public protocol WhimStore: Sendable {
     func saveConfigurationRevision(_ revision: ConfigurationRevision) async throws
     func configurationRevision(for noteID: NoteID) async throws -> ConfigurationRevision?
     func note(id: NoteID) async throws -> Note?
+    func noteWithDeliveryAttempts(id: NoteID) async throws -> (note: Note, attempts: [Attempt])?
     func deliveryAttempts(noteID: NoteID) async throws -> [Attempt]
     func listNotes(filter: NoteFilter) async throws -> [NoteProjection]
+    func recentNotes(limit: Int) async throws -> [NoteProjection]
+    func unsentNoteProjections() async throws -> [NoteProjection]
+    func automaticDeliveryNotes() async throws -> [Note]
     func saveFinalized(_ finalized: FinalizedRecording) async throws -> Note
     /// Metadata is durable, but playable audio has not yet arrived on this device.
     func savePendingPeerNote(_ recording: FinalizedRecording) async throws -> Note
@@ -47,19 +62,62 @@ public protocol WhimStore: Sendable {
 }
 
 public extension WhimStore {
+    func recentNotes(limit: Int) async throws -> [NoteProjection] {
+        guard limit > 0 else { return [] }
+        return Array(try await listNotes(filter: .all).prefix(limit))
+    }
+    func unsentNoteProjections() async throws -> [NoteProjection] {
+        try await listNotes(filter: .all).filter { $0.status != .sent }
+    }
     func saveConfigurationTestError(_ error: WebhookErrorProjection) async throws { throw WhimStoreError.unsupportedOperation }
     func configurationTestErrors() async throws -> [WebhookErrorProjection] { [] }
+    func webhookErrors() async throws -> [WebhookErrorProjection] {
+        var errors = try await configurationTestErrors()
+        for summary in try await listNotes(filter: .all) {
+            guard let note = try await note(id: summary.id) else { continue }
+            errors += note.delivery.failedAttempts.map { WebhookErrorProjection(note: note, failure: $0) }
+        }
+        return errors
+    }
     func savePendingPeerNote(_ recording: FinalizedRecording) async throws -> Note { throw WhimStoreError.unsupportedOperation }
     func setAudioSynchronization(_ value: AudioSynchronization?, noteID: NoteID) async throws { throw WhimStoreError.unsupportedOperation }
     func replaceAudioSynchronization(_ expected: AudioSynchronization, with value: AudioSynchronization, noteID: NoteID) async throws -> Bool { throw WhimStoreError.unsupportedOperation }
     func markAudioExpired(noteID: NoteID, at date: Date) async throws -> Bool { throw WhimStoreError.unsupportedOperation }
+    func markAudioCleanupCompleted(noteID: NoteID) async throws {}
+    func retentionNoteIDs() async throws -> [NoteID] { try await listNotes(filter: .sent).map(\.id) }
+    func audioRecoveryNoteIDs() async throws -> [NoteID] { try await listNotes(filter: .all).map(\.id) }
+    func localAudioState(noteID: NoteID) async throws -> (url: URL, expired: Bool, verifiedVersion: Data?)? {
+        guard let note = try await note(id: noteID), note.localError == nil, note.audioSynchronization == nil else { return nil }
+        return (note.audioURL, note.audioExpiredAt != nil, nil)
+    }
+    func recordVerifiedRecoveryAudio(_ versions: [NoteID: Data]) async throws {}
+    func cachedAudioWaveform(noteID: NoteID) async throws -> Data? { nil }
+    func recordCachedAudioWaveform(_ waveform: Data, noteID: NoteID) async throws {}
+    func audioSynchronizationNoteIDs() async throws -> [NoteID] {
+        try await listNotes(filter: .all).compactMap { $0.audioSynchronization == nil ? nil : $0.id }
+    }
+    func outgoingPeerNoteIDs() async throws -> [NoteID] {
+        try await listNotes(filter: .all).compactMap { $0.audioSynchronization == nil ? $0.id : nil }
+    }
     func latestConfigurationRevision() async throws -> ConfigurationRevision? { nil }
     func reset() async throws { throw WhimStoreError.unsupportedOperation }
+    func noteWithDeliveryAttempts(id: NoteID) async throws -> (note: Note, attempts: [Attempt])? {
+        guard let note = try await note(id: id) else { return nil }
+        return (note, try await deliveryAttempts(noteID: id))
+    }
     func deliveryAttempts(noteID: NoteID) async throws -> [Attempt] {
         guard let note = try await note(id: noteID) else { return [] }
         let values = note.delivery.activeAttempts + note.delivery.failedAttempts.map(\.attempt)
         var seen = Set<AttemptID>()
         return values.filter { seen.insert($0.id).inserted }
+    }
+    func automaticDeliveryNotes() async throws -> [Note] {
+        var candidates: [Note] = []
+        for projection in try await listNotes(filter: .all)
+            where !projection.requiresReview && (projection.status == .queued || projection.status == .sending) {
+            if let note = try await note(id: projection.id), note.canResumeAutomaticDelivery { candidates.append(note) }
+        }
+        return candidates
     }
     func beginRetryCycle(noteID: NoteID) async throws -> Bool { false }
     func markExhaustionNotified(noteID: NoteID, retryCycle: Int) async throws -> Bool { true }

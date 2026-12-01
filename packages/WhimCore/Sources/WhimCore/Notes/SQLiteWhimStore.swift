@@ -8,7 +8,7 @@ public actor SQLiteWhimStore: WhimStore {
     private let now: @Sendable () -> Date
     private var isConnected = true
 
-    private init(database: DatabaseQueue, now: @escaping @Sendable () -> Date) {
+    init(database: DatabaseQueue, now: @escaping @Sendable () -> Date) {
         self.database = database
         self.now = now
     }
@@ -26,49 +26,166 @@ public actor SQLiteWhimStore: WhimStore {
         return try await database.read { db in try Self.readNote(id: id, db: db, time: time, connected: connected) }
     }
 
+    public func noteWithDeliveryAttempts(id: NoteID) async throws -> (note: Note, attempts: [Attempt])? {
+        let time = now(), connected = isConnected
+        return try await database.read { db in
+            guard let snapshot = try Self.readNoteRows(id: id, db: db, time: time, connected: connected) else { return nil }
+            let rows = snapshot.attemptRows.sorted { ($0["attempt_order"] as Int64) < ($1["attempt_order"] as Int64) }
+            let decoder = JSONDecoder()
+            let attempts = try rows.compactMap { row -> Attempt? in
+                guard let metadata: Data = row["metadata"] else { return nil }
+                return try decoder.decode(Attempt.self, from: metadata)
+            }
+            return (snapshot.note, attempts)
+        }
+    }
+
+    private static let noteColumns = """
+        SELECT notes.id, notes.metadata, notes.local_error, notes.audio_expired_at,
+               notes.audio_synchronization, notes.audio_synchronization_retries,
+               deliveries.retry_cycle, deliveries.workflow_error,
+               EXISTS(SELECT 1 FROM leases WHERE leases.note_id = notes.id
+                   AND kind = 'delivery' AND expires_at > ?) AS has_execution_lease
+        FROM notes LEFT JOIN deliveries ON deliveries.note_id = notes.id
+        """
+
     private static func readNote(id: NoteID, db: Database, time: Date = Date(), connected: Bool = true) throws -> Note? {
-        guard let data = try Data.fetchOne(db, sql: "SELECT metadata FROM notes WHERE id = ?", arguments: [id.rawValue.uuidString]) else { return nil }
-        let recording = try JSONDecoder().decode(FinalizedRecording.self, from: data)
-        let retryCycle = try Int.fetchOne(db, sql: "SELECT retry_cycle FROM deliveries WHERE note_id = ?",
-            arguments: [id.rawValue.uuidString]) ?? 0
-        let workflowError = try String.fetchOne(db,
-            sql: "SELECT workflow_error FROM deliveries WHERE note_id = ?",
-            arguments: [id.rawValue.uuidString]).flatMap(DeliveryWorkflowError.init(rawValue:))
-        var delivery = Delivery(hasUsableConfiguration: try Self.latestRevision(db: db) != nil,
-            currentRetryCycle: retryCycle, workflowError: workflowError)
+        try readNoteRows(id: id, db: db, time: time, connected: connected)?.note
+    }
+
+    private static func readNoteRows(id: NoteID, db: Database, time: Date, connected: Bool) throws -> (note: Note, attemptRows: [Row])? {
+        let key = id.rawValue.uuidString
+        guard let row = try Row.fetchOne(db, sql: noteColumns + " WHERE notes.id = ?",
+            arguments: [time.timeIntervalSince1970, key]) else { return nil }
+        let configured = try latestRevision(db: db) != nil
+        let attempts = try Row.fetchAll(db, sql: "SELECT rowid AS attempt_order, metadata, failure FROM attempts WHERE note_id = ? ORDER BY id", arguments: [key])
+        let receipts = try Row.fetchAll(db, sql: "SELECT metadata FROM receipts WHERE note_id = ?", arguments: [key])
+        let note = try decodeNote(row, attempts: attempts, receipts: receipts, configured: configured,
+            connected: connected, decoder: JSONDecoder())
+        return (note, attempts)
+    }
+
+    private static func decodeNote(_ row: Row, attempts: [Row], receipts: [Row], configured: Bool,
+                                   connected: Bool, decoder: JSONDecoder) throws -> Note {
+        let recording = try decoder.decode(FinalizedRecording.self, from: row["metadata"])
+        let retryCycle: Int? = row["retry_cycle"]
+        let workflowError: String? = row["workflow_error"]
+        var delivery = Delivery(hasUsableConfiguration: configured, currentRetryCycle: retryCycle ?? 0,
+            workflowError: workflowError.flatMap(DeliveryWorkflowError.init(rawValue:)))
         delivery.isConnected = connected
-        delivery.hasExecutionLease = try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM leases WHERE note_id = ? AND kind = 'delivery' AND expires_at > ?)", arguments: [id.rawValue.uuidString, time.timeIntervalSince1970]) == true
-        for row in try Row.fetchAll(db, sql: "SELECT metadata, failure FROM attempts WHERE note_id = ? ORDER BY id", arguments: [id.rawValue.uuidString]) {
-            guard let metadata: Data = row["metadata"] else { continue }
-            if let failure: Data = row["failure"] {
-                delivery = DeliveryReducer.reduce(delivery, event: .attemptFailed(try JSONDecoder().decode(AttemptFailure.self, from: failure)))
+        delivery.hasExecutionLease = row["has_execution_lease"]
+        for attempt in attempts {
+            guard let metadata: Data = attempt["metadata"] else { continue }
+            if let failure: Data = attempt["failure"] {
+                delivery = DeliveryReducer.reduce(delivery, event: .attemptFailed(try decoder.decode(AttemptFailure.self, from: failure)))
             } else {
-                delivery = DeliveryReducer.reduce(delivery, event: .attemptStarted(try JSONDecoder().decode(Attempt.self, from: metadata)))
+                delivery = DeliveryReducer.reduce(delivery, event: .attemptStarted(try decoder.decode(Attempt.self, from: metadata)))
             }
         }
-        let receipts = try Data.fetchAll(db, sql: "SELECT metadata FROM receipts WHERE note_id = ?", arguments: [id.rawValue.uuidString])
-            .map { try JSONDecoder().decode(Receipt.self, from: $0) }
+        let orderedReceipts = try receipts.map { try decoder.decode(Receipt.self, from: $0["metadata"]) }
             .sorted { ($0.receivedAt, $0.attemptID.rawValue.uuidString) < ($1.receivedAt, $1.attemptID.rawValue.uuidString) }
-        for receipt in receipts { delivery = DeliveryReducer.reduce(delivery, event: .receipt(receipt)) }
+        for receipt in orderedReceipts { delivery = DeliveryReducer.reduce(delivery, event: .receipt(receipt)) }
+        let localError: String? = row["local_error"]
+        let expiredAt: Double? = row["audio_expired_at"]
+        let synchronization: Data? = row["audio_synchronization"]
+        let synchronizationRetries: Data? = row["audio_synchronization_retries"]
         return Note(id: recording.id, recordingSessionID: recording.recordingSessionID,
             title: recording.title, titleSource: recording.titleSource, createdAt: recording.createdAt,
             duration: recording.duration, source: recording.source, captureOutcome: recording.captureOutcome,
             requiresReview: recording.requiresReview, audioURL: recording.audioURL, delivery: delivery,
-            localError: try String.fetchOne(db, sql: "SELECT local_error FROM notes WHERE id = ?", arguments: [id.rawValue.uuidString]).flatMap(LocalAudioError.init(rawValue:)),
-            audioExpiredAt: try Double.fetchOne(db, sql: "SELECT audio_expired_at FROM notes WHERE id = ?", arguments: [id.rawValue.uuidString]).map(Date.init(timeIntervalSince1970:)),
-            audioSynchronization: try Data.fetchOne(db, sql: "SELECT audio_synchronization FROM notes WHERE id = ?", arguments: [id.rawValue.uuidString])
-                .map { try JSONDecoder().decode(AudioSynchronization.self, from: $0) },
-            audioSynchronizationRetries: try Data.fetchOne(db, sql: "SELECT audio_synchronization_retries FROM notes WHERE id = ?", arguments: [id.rawValue.uuidString])
-                .map { try JSONDecoder().decode([AudioSynchronizationRetry].self, from: $0) })
+            localError: localError.flatMap(LocalAudioError.init(rawValue:)),
+            audioExpiredAt: expiredAt.map(Date.init(timeIntervalSince1970:)),
+            audioSynchronization: try synchronization.map { try decoder.decode(AudioSynchronization.self, from: $0) },
+            audioSynchronizationRetries: try synchronizationRetries.map { try decoder.decode([AudioSynchronizationRetry].self, from: $0) })
     }
 
     public func markAudioExpired(noteID: NoteID, at date: Date) async throws -> Bool {
         try await database.write { db in
             guard let note = try Self.readNote(id: noteID, db: db),
                   note.delivery.receipt != nil, !note.requiresReview else { return false }
-            try db.execute(sql: "UPDATE notes SET audio_expired_at = COALESCE(audio_expired_at, ?) WHERE id = ?",
+            try db.execute(sql: "UPDATE notes SET audio_expired_at = COALESCE(audio_expired_at, ?), audio_waveform = NULL WHERE id = ?",
                 arguments: [date.timeIntervalSince1970, noteID.rawValue.uuidString])
             return true
+        }
+    }
+
+    public func markAudioCleanupCompleted(noteID: NoteID) async throws {
+        try await database.write { db in
+            try db.execute(sql: "UPDATE notes SET audio_cleanup_completed = 1 WHERE id = ? AND audio_expired_at IS NOT NULL",
+                arguments: [noteID.rawValue.uuidString])
+        }
+    }
+
+    public func retentionNoteIDs() async throws -> [NoteID] {
+        try await noteIDs(sql: """
+            SELECT id FROM notes
+            WHERE audio_cleanup_completed = 0 AND id IN (SELECT note_id FROM receipts)
+            ORDER BY created_at DESC, id ASC
+            """)
+    }
+
+    public func audioRecoveryNoteIDs() async throws -> [NoteID] {
+        try await noteIDs(sql: "SELECT id FROM notes WHERE audio_cleanup_completed = 0 ORDER BY created_at DESC, id ASC")
+    }
+
+    public func localAudioState(noteID: NoteID) async throws -> (url: URL, expired: Bool, verifiedVersion: Data?)? {
+        try await database.read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT metadata, local_error, audio_expired_at IS NOT NULL AS expired, audio_validation_version
+                FROM notes WHERE id = ? AND audio_synchronization IS NULL
+                """, arguments: [noteID.rawValue.uuidString]) else { return nil }
+            let localError: String? = row["local_error"]
+            guard localError.flatMap(LocalAudioError.init(rawValue:)) == nil else { return nil }
+            let audio = try JSONDecoder().decode(FinalizedRecording.self, from: row["metadata"])
+            return (audio.audioURL, row["expired"], row["audio_validation_version"])
+        }
+    }
+
+    public func recordVerifiedRecoveryAudio(_ versions: [NoteID: Data]) async throws {
+        guard !versions.isEmpty else { return }
+        try await database.write { db in
+            let update = try db.makeStatement(sql: """
+                UPDATE notes SET audio_validation_version = ?
+                WHERE id = ? AND local_error IS NULL AND audio_expired_at IS NULL AND audio_synchronization IS NULL
+                """)
+            for (id, version) in versions {
+                try update.execute(arguments: [version, id.rawValue.uuidString])
+            }
+        }
+    }
+
+    public func cachedAudioWaveform(noteID: NoteID) async throws -> Data? {
+        try await database.read { db in
+            try Data.fetchOne(db, sql: """
+                SELECT audio_waveform FROM notes
+                WHERE id = ? AND local_error IS NULL AND audio_expired_at IS NULL AND audio_synchronization IS NULL
+                """, arguments: [noteID.rawValue.uuidString])
+        }
+    }
+
+    public func recordCachedAudioWaveform(_ waveform: Data, noteID: NoteID) async throws {
+        try await database.write { db in
+            try db.execute(sql: """
+                UPDATE notes SET audio_waveform = ?
+                WHERE id = ? AND local_error IS NULL AND audio_expired_at IS NULL AND audio_synchronization IS NULL
+                """, arguments: [waveform, noteID.rawValue.uuidString])
+        }
+    }
+
+    public func audioSynchronizationNoteIDs() async throws -> [NoteID] {
+        try await noteIDs(sql: "SELECT id FROM notes WHERE audio_synchronization IS NOT NULL ORDER BY created_at DESC, id ASC")
+    }
+
+    public func outgoingPeerNoteIDs() async throws -> [NoteID] {
+        try await noteIDs(sql: "SELECT id FROM notes WHERE audio_synchronization IS NULL ORDER BY created_at DESC, id ASC")
+    }
+
+    private func noteIDs(sql: String) async throws -> [NoteID] {
+        try await database.read { db in
+            try String.fetchAll(db, sql: sql).map { id in
+                guard let uuid = UUID(uuidString: id) else { throw WhimStoreError.invalidEvent }
+                return NoteID(rawValue: uuid)
+            }
         }
     }
 
@@ -237,9 +354,31 @@ public actor SQLiteWhimStore: WhimStore {
 
     public func configurationTestErrors() async throws -> [WebhookErrorProjection] {
         try await database.read { db in
-            try Data.fetchAll(db, sql: "SELECT metadata FROM configuration_test_errors").map {
-                try JSONDecoder().decode(WebhookErrorProjection.self, from: $0)
+            try Self.readConfigurationTestErrors(db, decoder: JSONDecoder())
+        }
+    }
+
+    private static func readConfigurationTestErrors(_ db: Database, decoder: JSONDecoder) throws -> [WebhookErrorProjection] {
+        try Data.fetchAll(db, sql: "SELECT metadata FROM configuration_test_errors").map {
+            try decoder.decode(WebhookErrorProjection.self, from: $0)
+        }
+    }
+
+    public func webhookErrors() async throws -> [WebhookErrorProjection] {
+        try await database.read { db in
+            let decoder = JSONDecoder()
+            let configurationErrors = try Self.readConfigurationTestErrors(db, decoder: decoder)
+            let failures = try Row.fetchAll(db, sql: """
+                SELECT notes.metadata AS note_metadata, attempts.failure
+                FROM attempts JOIN notes ON notes.id = attempts.note_id
+                WHERE attempts.failure IS NOT NULL AND attempts.metadata IS NOT NULL
+                ORDER BY notes.created_at DESC, notes.id ASC, attempts.id ASC
+                """).map { row in
+                    let note = try decoder.decode(FinalizedRecording.self, from: row["note_metadata"])
+                    let failure = try decoder.decode(AttemptFailure.self, from: row["failure"])
+                    return WebhookErrorProjection(noteID: note.id, noteTitle: note.title, failure: failure)
             }
+            return configurationErrors + failures
         }
     }
 
@@ -296,13 +435,85 @@ public actor SQLiteWhimStore: WhimStore {
     }
 
     public func listNotes(filter: NoteFilter) async throws -> [NoteProjection] {
+        try await readNoteBatch(scope: filter == .failed ? .possibleFailures : .all) { note in
+            let projection = NoteProjection(note: note)
+            return projection.matches(filter) ? projection : nil
+        }
+    }
+
+    public func recentNotes(limit: Int) async throws -> [NoteProjection] {
+        guard limit > 0 else { return [] }
+        return try await readNoteBatch(scope: .recent(limit)) { NoteProjection(note: $0) }
+    }
+
+    public func automaticDeliveryNotes() async throws -> [Note] {
+        try await readNoteBatch(scope: .unsent) { note in
+            note.canResumeAutomaticDelivery ? note : nil
+        }
+    }
+
+    public func unsentNoteProjections() async throws -> [NoteProjection] {
+        try await readNoteBatch(scope: .unsent) { NoteProjection(note: $0) }
+    }
+
+    private enum NoteBatchScope: Equatable { case all, recent(Int), unsent, possibleFailures }
+
+    private func readNoteBatch<Result: Sendable>(scope: NoteBatchScope,
+        project: @escaping @Sendable (Note) -> Result?) async throws -> [Result] {
         let time = now(), connected = isConnected
         return try await database.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM notes ORDER BY created_at DESC, id ASC").compactMap { rawID in
-                guard let note = try Self.readNote(id: NoteID(rawValue: UUID(uuidString: rawID)!), db: db, time: time, connected: connected) else { return nil }
-                let projection = NoteProjection(note: note)
-                guard projection.matches(filter) else { return nil }
-                return projection
+            // Receipt note IDs are non-null. SQLite can build the lookup once per query.
+            let withoutReceipt = "NOT IN (SELECT note_id FROM receipts)"
+            let noteScope: String
+            let attemptCandidates: String
+            let receiptScope: String
+            switch scope {
+            case .all:
+                noteScope = ""; attemptCandidates = "SELECT id FROM notes"; receiptScope = ""
+            case .recent(let limit):
+                let recent = "SELECT id FROM notes ORDER BY created_at DESC, id ASC LIMIT \(limit)"
+                noteScope = " WHERE notes.id IN (\(recent))"
+                attemptCandidates = recent
+                receiptScope = " WHERE note_id IN (\(recent))"
+            case .unsent:
+                noteScope = " WHERE notes.id \(withoutReceipt)"
+                attemptCandidates = "SELECT id FROM notes"
+                receiptScope = ""
+            case .possibleFailures:
+                // A delivered Note can still need Watch audio. The decoded status
+                // remains authoritative for retry cycles and synchronization state.
+                noteScope = """
+                     WHERE notes.audio_synchronization IS NOT NULL OR (
+                         notes.id \(withoutReceipt) AND (
+                             notes.local_error IS NOT NULL
+                             OR notes.id IN (SELECT note_id FROM deliveries WHERE workflow_error IS NOT NULL)
+                             OR notes.id IN (SELECT note_id FROM attempts WHERE failure IS NOT NULL)
+                         )
+                     )
+                    """
+                attemptCandidates = "SELECT notes.id FROM notes\(noteScope)"
+                receiptScope = " WHERE note_id IN (SELECT id FROM notes WHERE audio_synchronization IS NOT NULL)"
+            }
+            let rows = try Row.fetchAll(db, sql: Self.noteColumns + noteScope + " ORDER BY notes.created_at DESC, notes.id ASC",
+                arguments: [time.timeIntervalSince1970])
+            guard !rows.isEmpty else { return [] }
+            let configured = try Self.latestRevision(db: db) != nil
+            // A Receipt determines the delivered projection. Start from outstanding
+            // Notes so the attempt index never visits their delivered neighbors.
+            let attempts = try Row.fetchAll(db, sql: """
+                SELECT note_id, metadata, failure FROM attempts
+                WHERE note_id IN (SELECT id FROM (\(attemptCandidates)) WHERE id \(withoutReceipt))
+                ORDER BY id
+                """)
+            let receipts = scope == .unsent ? [] : try Row.fetchAll(db, sql: "SELECT note_id, metadata FROM receipts" + receiptScope)
+            let attemptsByNote = Dictionary(grouping: attempts) { $0["note_id"] as String }
+            let receiptsByNote = Dictionary(grouping: receipts) { $0["note_id"] as String }
+            let decoder = JSONDecoder()
+            return try rows.compactMap { row in
+                let id: String = row["id"]
+                let note = try Self.decodeNote(row, attempts: attemptsByNote[id] ?? [], receipts: receiptsByNote[id] ?? [],
+                    configured: configured, connected: connected, decoder: decoder)
+                return project(note)
             }
         }
     }

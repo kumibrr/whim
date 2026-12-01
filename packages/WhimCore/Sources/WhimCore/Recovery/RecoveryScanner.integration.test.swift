@@ -1,8 +1,70 @@
 import Foundation
+import GRDB
+import Synchronization
 import XCTest
 @testable import WhimCore
 
 final class RecoveryTests: XCTestCase {
+    func testRecoveryDoesNotReadDeliveryHistory() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let files = try AudioFileStore(root: h.root, closeWriter: { _ in })
+        let recording = try h.recording()
+        try writeAudioFixture(to: files.temporaryURL(for: recording.recordingSessionID))
+        let note = try await files.finalize(recording, in: h.store)
+
+        let attemptReads = Mutex(0)
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in
+            db.trace { event in
+                if event.description.hasPrefix("SELECT"), event.description.contains("FROM attempts") {
+                    attemptReads.withLock { $0 += 1 }
+                }
+            }
+        }
+        let store = try SQLiteWhimStore(database: DatabaseQueue(path: h.databaseURL.path, configuration: configuration), now: { Date() })
+        let scanner = RecoveryScanner(store: store, files: files)
+        let inventory = try await scanner.inventory()
+        XCTAssertEqual(inventory.notes, [note.id])
+        XCTAssertEqual(inventory.durable, [note.id])
+        XCTAssertEqual(attemptReads.withLock { $0 }, 0)
+
+        try await scanner.scan(inventory)
+        XCTAssertEqual(attemptReads.withLock { $0 }, 0)
+    }
+
+    func testRecoveryReusesPersistedValidationUntilAudioChanges() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let files = try AudioFileStore(root: h.root, closeWriter: { _ in })
+        let recording = try h.recording()
+        try writeAudioFixture(to: files.temporaryURL(for: recording.recordingSessionID))
+        let note = try await files.finalize(recording, in: h.store)
+
+        let initialFiles = CountingAudioValidationFiles(base: files)
+        try await RecoveryScanner(store: h.store, files: initialFiles).scan()
+        XCTAssertEqual(initialFiles.validationCount, 1)
+
+        let reopened: any WhimStore = try SQLiteWhimStore.open(at: h.databaseURL)
+        let reopenedFiles = CountingAudioValidationFiles(base: files)
+        try await RecoveryScanner(store: reopened, files: reopenedFiles).scan()
+        XCTAssertEqual(reopenedFiles.validationCount, 0, "An unchanged recording does not need another full decode")
+
+        let url = files.audioURL(for: note.id)
+        let original = try Data(contentsOf: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.write(contentsOf: Data(repeating: 0, count: original.count))
+        try writer.close()
+        let modified = try XCTUnwrap(attributes[.modificationDate] as? Date)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+
+        try await RecoveryScanner(store: reopened, files: reopenedFiles).scan()
+        let changed = try await reopened.note(id: note.id)
+        XCTAssertEqual(reopenedFiles.validationCount, 1)
+        XCTAssertEqual(changed?.localError, .unreadable)
+    }
+
     func testFrozenInventoryDoesNotRecoverLaterSessionsOrDiscardedCandidates() async throws {
         let h = try PersistenceHarness()
         defer { h.remove() }

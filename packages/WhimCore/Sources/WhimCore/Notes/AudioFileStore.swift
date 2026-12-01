@@ -39,6 +39,35 @@ public extension AudioFileManaging {
     func claimOwnership(noteID: NoteID) throws -> AudioFileOwnership? { AudioFileOwnership() }
 }
 
+struct ReadableAudioVersion: Codable, Equatable, Sendable {
+    private let validationSchema: UInt8
+    private let device: dev_t
+    private let inode: ino_t
+    private let size: off_t
+    private let modifiedSeconds: Int
+    private let modifiedNanoseconds: Int
+    private let changedSeconds: Int
+    private let changedNanoseconds: Int
+
+    func matchesStoredValidation(_ value: Data?, decoder: JSONDecoder = JSONDecoder()) -> Bool {
+        guard let value else { return false }
+        return (try? decoder.decode(Self.self, from: value)) == self
+    }
+
+    static func read(at url: URL) -> Self? {
+        guard url.isFileURL else { return nil }
+        // Opening the file also checks access when its protection class changes.
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var attributes = stat()
+        guard fstat(descriptor, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Self(validationSchema: 1, device: attributes.st_dev, inode: attributes.st_ino, size: attributes.st_size,
+            modifiedSeconds: attributes.st_mtimespec.tv_sec, modifiedNanoseconds: attributes.st_mtimespec.tv_nsec,
+            changedSeconds: attributes.st_ctimespec.tv_sec, changedNanoseconds: attributes.st_ctimespec.tv_nsec)
+    }
+}
+
 public struct AudioFileStore: AudioFileManaging {
     private let root: URL
     private let durability: any FileDurability

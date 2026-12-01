@@ -1,10 +1,165 @@
 import Foundation
 import AVFoundation
 import GRDB
+import Synchronization
 import XCTest
 @testable import WhimCore
 
 final class PersistenceTests: XCTestCase {
+    func testReopenedNoteFindsItsAttemptsAndReceiptsWithoutScanningHistory() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let now = Date(timeIntervalSince1970: 1_000)
+        let note = try await h.store.saveFinalized(h.recording(createdAt: now))
+        let revision = ConfigurationRevision(id: .init(), changedAt: now,
+            endpoint: .init(scheme: "https", host: "example.com", path: "/whim"))
+        try await h.store.saveConfigurationRevision(revision)
+        let attempt = Attempt(noteID: note.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: revision.endpoint, startedAt: now)
+        _ = try await h.store.apply(.attemptStarted(attempt), to: note.id)
+        let receipt = Receipt(attemptID: attempt.id, noteID: note.id, receivedAt: now, statusCode: 204)
+        _ = try await h.store.apply(.receipt(receipt), to: note.id)
+
+        let legacy = try DatabaseQueue(path: h.databaseURL.path)
+        try await legacy.write { db in
+            try db.execute(sql: "DROP INDEX IF EXISTS attempts_by_note; DROP INDEX IF EXISTS receipts_by_note")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v9-delivery-note-indexes'")
+        }
+        let reopened: any WhimStore = try SQLiteWhimStore.open(at: h.databaseURL)
+        let snapshot = try await reopened.noteWithDeliveryAttempts(id: note.id)
+        XCTAssertEqual(snapshot?.note.delivery.receipt, receipt)
+        XCTAssertEqual(snapshot?.attempts.map(\.id), [attempt.id])
+
+        let upgraded = try DatabaseQueue(path: h.databaseURL.path)
+        let queries = ["SELECT rowid, metadata, failure FROM attempts WHERE note_id = ? ORDER BY id",
+            "SELECT metadata FROM receipts WHERE note_id = ?"]
+        let plans: [String] = try await upgraded.read { db in
+            try queries.map { query in
+                try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + query, arguments: [note.id.rawValue.uuidString])
+                    .map { $0["detail"] as String }.joined(separator: "\n")
+            }
+        }
+        XCTAssertTrue(plans[0].contains("SEARCH attempts USING INDEX"), plans[0])
+        XCTAssertFalse(plans[0].contains("USE TEMP B-TREE"), plans[0])
+        XCTAssertTrue(plans[1].contains("SEARCH receipts USING INDEX"), plans[1])
+    }
+
+    func testAutomaticDeliverySelectionSkipsArchivedNotesAndUsesCanonicalRetryStatus() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let now = Date(timeIntervalSince1970: 1_000)
+        let endpoint = SanitizedEndpoint(scheme: "https", host: "example.com", path: "/hook")
+        let revision = ConfigurationRevision(id: ConfigurationRevisionID(), changedAt: now, endpoint: endpoint)
+        try await h.store.saveConfigurationRevision(revision)
+        let archived = try await h.store.saveFinalized(h.recording(createdAt: now))
+        _ = try await h.store.apply(.receipt(.init(attemptID: AttemptID(), noteID: archived.id,
+            receivedAt: now, statusCode: 204)), to: archived.id)
+        let queued = try await h.store.saveFinalized(h.recording(createdAt: now.addingTimeInterval(-1)))
+        let sending = try await h.store.saveFinalized(h.recording(createdAt: now.addingTimeInterval(-2)))
+        let active = Attempt(noteID: sending.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: endpoint, startedAt: now)
+        _ = try await h.store.apply(.attemptStarted(active), to: sending.id)
+        let failed = try await h.store.saveFinalized(h.recording(createdAt: now.addingTimeInterval(-3)))
+        let rejected = Attempt(noteID: failed.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: endpoint, startedAt: now)
+        _ = try await h.store.apply(.attemptFailed(.init(attempt: rejected, failedAt: now, reason: .httpStatus(400))), to: failed.id)
+        _ = try await h.store.savePendingPeerNote(h.recording(createdAt: now.addingTimeInterval(-4)))
+        let db = try DatabaseQueue(path: h.databaseURL.path)
+        try await db.write { db in
+            try db.execute(sql: "UPDATE notes SET metadata = ? WHERE id = ?",
+                arguments: [Data("Invalid archived metadata".utf8), archived.id.rawValue.uuidString])
+        }
+
+        let store: any WhimStore = h.store
+        let candidates = try await store.automaticDeliveryNotes()
+        XCTAssertEqual(candidates.map(\.id), [queued.id, sending.id])
+        XCTAssertEqual(candidates.map(\.delivery.status), [.queued, .sending])
+    }
+
+    func testHistoryUsesReceiptWithoutDecodingArchivedAttempts() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let now = Date(timeIntervalSince1970: 1_000)
+        let revision = ConfigurationRevision(id: .init(), changedAt: now,
+            endpoint: .init(scheme: "https", host: "example.com", path: "/whim"))
+        try await h.store.saveConfigurationRevision(revision)
+        let sent = try await h.store.saveFinalized(h.recording(createdAt: now))
+        let failed = Attempt(noteID: sent.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: revision.endpoint, startedAt: now)
+        _ = try await h.store.apply(.attemptFailed(.init(attempt: failed, failedAt: now, reason: .network)), to: sent.id)
+        let receivedAt = now.addingTimeInterval(1)
+        let successful = Attempt(noteID: sent.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: revision.endpoint, startedAt: receivedAt)
+        _ = try await h.store.apply(.attemptStarted(successful), to: sent.id)
+        _ = try await h.store.apply(.receipt(.init(attemptID: successful.id, noteID: sent.id,
+            receivedAt: receivedAt, statusCode: 204)), to: sent.id)
+        let detail = try await h.store.noteWithDeliveryAttempts(id: sent.id)
+        XCTAssertEqual(detail?.attempts.map(\.id), [failed.id, successful.id])
+
+        // A History row needs the durable Receipt and its Note metadata only.
+        try await DatabaseQueue(path: h.databaseURL.path).write { db in
+            try db.execute(sql: "UPDATE attempts SET failure = ? WHERE id = ?",
+                arguments: [Data("Invalid archived Attempt".utf8), failed.id.rawValue.uuidString])
+        }
+        let timeline = try await h.store.listNotes(filter: .all)
+        XCTAssertEqual(timeline.map(\.id), [sent.id])
+        XCTAssertEqual(timeline.map(\.status), [.sent])
+        let recent = try await h.store.recentNotes(limit: 25)
+        XCTAssertEqual(recent, timeline)
+    }
+
+    func testLargeHistoryReadsWithBoundedQueries() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let endpoint = SanitizedEndpoint(scheme: "https", host: "example.com", path: "/hook")
+        let revision = ConfigurationRevision(id: ConfigurationRevisionID(), changedAt: Date(), endpoint: endpoint)
+        try await h.store.saveConfigurationRevision(revision)
+        let time = Date(timeIntervalSince1970: 1_000)
+        let sent = try await h.store.saveFinalized(h.recording(createdAt: time))
+        let attempt = Attempt(noteID: sent.id, configurationRevisionID: revision.id, device: .appleWatch,
+            endpoint: endpoint, startedAt: time)
+        _ = try await h.store.apply(.receipt(.init(attemptID: attempt.id, noteID: sent.id,
+            receivedAt: time, statusCode: 204)), to: sent.id)
+        let sending = try await h.store.saveFinalized(h.recording(createdAt: time.addingTimeInterval(-1)))
+        let active = Attempt(noteID: sending.id, configurationRevisionID: revision.id, device: .iphone,
+            endpoint: endpoint, startedAt: time)
+        _ = try await h.store.apply(.attemptStarted(active), to: sending.id)
+        _ = try await h.store.acquireLease(.delivery, noteID: sending.id, owner: UUID(), until: time.addingTimeInterval(60))
+        for offset in 2..<1_000 {
+            _ = try await h.store.saveFinalized(h.recording(createdAt: time.addingTimeInterval(-Double(offset))))
+        }
+
+        let selects = Mutex(0)
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in
+            db.trace { event in
+                let sql = event.description
+                if sql.hasPrefix("SELECT"), !sql.contains("FROM sqlite_master") {
+                    selects.withLock { $0 += 1 }
+                }
+            }
+        }
+        let store = try SQLiteWhimStore(database: DatabaseQueue(path: h.databaseURL.path, configuration: configuration), now: { time })
+        let notes = try await store.listNotes(filter: .all)
+        let queryCount = selects.withLock { $0 }
+
+        XCTAssertEqual(notes.count, 1_000)
+        XCTAssertEqual(Array(notes.prefix(2).map(\.id)), [sent.id, sending.id])
+        XCTAssertEqual(Array(notes.prefix(3).map(\.status)), [.sent, .sending, .queued])
+        XCTAssertLessThanOrEqual(queryCount, 4)
+        let sentNotes = try await store.listNotes(filter: .sent)
+        XCTAssertEqual(sentNotes.map(\.id), [sent.id])
+
+        // An older row outside the preview must not be decoded on the first read.
+        let oldest = try XCTUnwrap(notes.last)
+        try await DatabaseQueue(path: h.databaseURL.path).write { db in
+            try db.execute(sql: "UPDATE notes SET metadata = ? WHERE id = ?",
+                arguments: [Data("Invalid archived metadata".utf8), oldest.id.rawValue.uuidString])
+        }
+        let recent = try await store.recentNotes(limit: 25)
+        XCTAssertEqual(recent, Array(notes.prefix(25)))
+    }
+
     // Break: a database created before workflow failures existed can no longer open or persist the new state.
     func testV2DatabaseMigratesWorkflowFailureAcrossReopen() async throws {
         let h = try PersistenceHarness()

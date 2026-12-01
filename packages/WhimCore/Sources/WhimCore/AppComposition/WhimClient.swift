@@ -214,8 +214,12 @@ public struct WebhookErrorProjection: Codable, Equatable, Sendable {
     }
 
     public init(note: Note, failure: AttemptFailure) {
+        self.init(noteID: note.id, noteTitle: note.title, failure: failure)
+    }
+
+    init(noteID: NoteID, noteTitle: String, failure: AttemptFailure) {
         attemptID = failure.attempt.id.rawValue.uuidString.lowercased()
-        noteID = note.id.rawValue.uuidString.lowercased(); noteTitle = note.title
+        self.noteID = noteID.rawValue.uuidString.lowercased(); self.noteTitle = noteTitle
         device = failure.attempt.device == .iphone ? .iphone : .appleWatch
         failedAt = failure.failedAt; destination = .init(failure.attempt.endpoint)
         failureReason = failure.reason.externalRawValue; responseStatusCode = failure.reason.statusCode

@@ -54,7 +54,13 @@ public struct Note: Codable, Equatable, Sendable {
     public let audioSynchronization: AudioSynchronization?
     public let audioSynchronizationRetries: [AudioSynchronizationRetry]?
 
+    var allowsLocalPlayback: Bool { localError == nil && audioExpiredAt == nil && audioSynchronization == nil }
     public var isDeliveryEligible: Bool { audioSynchronization == nil && !requiresReview && localError == nil && delivery.receipt == nil }
+    var canResumeAutomaticDelivery: Bool {
+        guard isDeliveryEligible else { return false }
+        let status = delivery.status
+        return status == .queued || status == .sending
+    }
 
     public init(
         id: NoteID,
@@ -153,7 +159,7 @@ public struct NoteProjection: Codable, Equatable, Sendable {
         source = note.source
         status = note.localError != nil && note.delivery.receipt == nil ? .failed : note.delivery.status
         requiresReview = note.requiresReview
-        self.hasLocalAudio = hasLocalAudio && note.localError == nil && note.audioExpiredAt == nil && note.audioSynchronization == nil
+        self.hasLocalAudio = hasLocalAudio && note.allowsLocalPlayback
         audioSynchronization = note.audioSynchronization
         localError = note.localError
         workflowError = note.delivery.workflowError
