@@ -1,5 +1,12 @@
 # @whim/app
 
+## 1.2.5
+
+### Patch Changes
+
+- 265b8a6: Speed up recording, settings, and History loading on iPhone and Apple Watch by keeping recovery, maintenance, and Watch synchronization in the background, batching Note reads, caching waveforms and audio validation, loading History lazily, and scoping Live Activity Stop to its Recording Session.
+- 9257837: Fix the Record a Whim shortcut on the Apple Watch Ultra Action button and add a Watch-local Record a Whim control on watchOS 26 and later. The iPhone control opens Whim after authentication so it is excluded from the Watch picker.
+
 ## 1.2.4
 
 ### Patch Changes
