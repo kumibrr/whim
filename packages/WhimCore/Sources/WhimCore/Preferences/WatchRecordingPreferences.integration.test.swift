@@ -52,6 +52,8 @@ final class WatchRecordingSynchronizationIntegrationTests: XCTestCase {
         phone.transport.available = false
         try await phone.peer().queueWatchRecordingPreferences(old)
         try await phone.peer().queueWatchRecordingPreferences(newest)
+        // A startup load can finish after a subsequent settings save prepared a newer revision.
+        try await phone.peer().queueWatchRecordingPreferences(old)
         XCTAssertTrue(phone.transport.messages.isEmpty)
         phone.transport.available = true
         let sender = try phone.peer()

@@ -24,12 +24,14 @@ public actor ConnectivityMergeService {
     }
 
     public func queueWatchRecordingPreferences(_ transfer: WatchRecordingPreferencesTransfer) async throws {
-        guard device == .iphone else { return }
+        if try enqueueWatchRecordingPreferences(transfer) { try await flush() }
+    }
+
+    func enqueueWatchRecordingPreferences(_ transfer: WatchRecordingPreferencesTransfer,
+                                          expectedGeneration: ResetGeneration? = nil) throws -> Bool {
+        guard device == .iphone else { return false }
         try transfer.preferences.validate()
-        // Enqueue first: a crash before recording publication simply repeats this idempotent enqueue.
-        try journal.enqueue(.init(generation: generation(), payload: .watchRecordingPreferences(transfer)))
-        try journal.write(transfer, key: "watchRecordingOutgoing")
-        try await flush()
+        return try journal.enqueueWatchRecordingPreferences(transfer, expectedGeneration: expectedGeneration)
     }
 
     @discardableResult public func apply(_ envelope: ConnectivityEnvelope) async throws -> NoteID? {
@@ -127,7 +129,7 @@ public actor ConnectivityMergeService {
         default: break
         }
         guard let id = envelope.payload.noteID else { return nil }
-        for message in try journal.inbox() where message.generation == envelope.generation {
+        for message in try journal.inbox(noteID: id) where message.generation == envelope.generation {
             if case .noteMetadata(let metadata) = message.payload, metadata.id == id {
                 _ = try await importNote(metadata)
             }
@@ -136,14 +138,41 @@ public actor ConnectivityMergeService {
 
     }
 
+    struct ReceivedAudioValidation: Sendable {
+        let version: ReadableAudioVersion
+        let error: LocalAudioError?
+    }
+
+    func validateReceivedAudio(at url: URL, metadata envelope: ConnectivityEnvelope) async -> ReceivedAudioValidation? {
+        guard envelope.schemaVersion == 1, case .noteMetadata = envelope.payload,
+              let current = try? generation(), envelope.generation >= current else { return nil }
+        return await Task.detached(priority: .utility) { [files] in
+            guard let version = ReadableAudioVersion.read(at: url) else { return nil }
+            let error = files.audioError(at: url)
+            guard ReadableAudioVersion.read(at: url) == version else { return nil }
+            return ReceivedAudioValidation(version: version, error: error)
+        }.value
+    }
+
     /// The platform adapter already owns the received file before invoking this actor.
     @discardableResult public func receiveFile(at url: URL, metadata envelope: ConnectivityEnvelope) async throws -> NoteID? {
+        try await receiveFile(at: url, metadata: envelope, validation: nil)
+    }
+
+    func receiveFile(at url: URL, metadata envelope: ConnectivityEnvelope,
+                     validation: ReceivedAudioValidation?) async throws -> NoteID? {
         guard envelope.schemaVersion == 1 else { throw ConnectivityError.unsupportedSchema }
         guard envelope.generation >= (try journal.resetState().generation) else { return nil }
         guard case .noteMetadata(let metadata) = envelope.payload,
               FileManager.default.fileExists(atPath: url.path) else { throw ConnectivityError.invalidFile }
         guard !(try await store.deletions()).contains(where: { $0.noteID == metadata.id }) else { return nil }
-        if files.audioError(at: url) != nil {
+        let audioError: LocalAudioError?
+        if let validation, ReadableAudioVersion.read(at: url) == validation.version {
+            audioError = validation.error
+        } else {
+            audioError = files.audioError(at: url)
+        }
+        if audioError != nil {
             guard envelope.generation == (try generation()), device == .iphone, metadata.source == .appleWatch else { return nil }
             _ = try await store.savePendingPeerNote(metadata.finalized(audioURL: files.audioURL(for: metadata.id)))
             try await rejectAudio(metadata.id, respondingTo: metadata.audioRequestID)
@@ -176,7 +205,7 @@ public actor ConnectivityMergeService {
             _ = try await importNote(.init(existing))
             return try await mergeState(metadata.id)
         }
-        for message in try journal.inbox() where message.generation == envelope.generation {
+        for message in try journal.inbox(noteID: metadata.id) where message.generation == envelope.generation {
             if case .noteMetadata(let value) = message.payload, value.id == metadata.id {
                 _ = try await importNote(value)
                 return try await mergeState(value.id)
@@ -316,7 +345,7 @@ public actor ConnectivityMergeService {
     private func mergeState(_ id: NoteID) async throws -> NoteID? {
         guard let note = try await store.note(id: id) else { return nil }
         let current = try generation()
-        let messages = try journal.inbox().filter { $0.payload.noteID == id && $0.generation == current }
+        let messages = try journal.inbox(noteID: id).filter { $0.generation == current }
         for message in messages {
             switch message.payload {
             case .attempt(let attempt):
@@ -365,7 +394,7 @@ public actor ConnectivityMergeService {
     /// Finish destructive work before admitting any new Recording Session.
     @discardableResult public func recoverReset() async throws -> Bool {
         let before = try journal.resetState()
-        let resets = try journal.inbox().filter { if case .reset = $0.payload { true } else { false } }
+        let resets = try journal.inboxResets()
         if let latest = resets.max(by: { $0.generation < $1.generation }) { _ = try await apply(latest) }
         let state = try journal.resetState()
         if !state.complete { try await eraseForReset(state.generation) }
@@ -386,8 +415,11 @@ public actor ConnectivityMergeService {
         // Rejected file metadata never enters the ordinary inbox: replaying it as
         // a control message would falsely acknowledge the rejected file as durable.
         // Its metadata-only Note is enough to reconstruct interrupted repair intent.
-        for projection in try await store.listNotes(filter: .all) where projection.audioSynchronization != nil {
-            if let note = try await store.note(id: projection.id) { _ = try await importNote(.init(note)) }
+        for id in try await store.audioSynchronizationNoteIDs() {
+            try Task.checkCancellation()
+            if let note = try await store.note(id: id), note.audioSynchronization != nil {
+                _ = try await importNote(.init(note))
+            }
         }
         for deletion in try await store.deletions() {
             try files.delete(noteID: deletion.noteID)
@@ -396,35 +428,45 @@ public actor ConnectivityMergeService {
     }
 
     public func queueNote(_ id: NoteID) async throws {
-        guard try journal.resetState().complete else { return }
-        guard let note = try await store.note(id: id) else { return }
-        guard note.audioSynchronization == nil else { return }
+        if try await enqueueNote(id) { try await flush() }
+    }
+
+    func enqueueNote(_ id: NoteID) async throws -> Bool {
+        guard try journal.resetState().complete else { return false }
+        guard let (note, attempts) = try await store.noteWithDeliveryAttempts(id: id),
+              note.audioSynchronization == nil else { return false }
         let current = try generation()
         if device == .appleWatch, note.source == .appleWatch, note.audioExpiredAt == nil {
             try journal.beginAudioHandoff(id, generation: current)
         }
         let metadata = ConnectivityEnvelope(generation: current, payload: .noteMetadata(.init(note)))
-        try journal.enqueue(metadata)
+        var outgoing = [ConnectivityJournal.Outgoing(envelope: metadata)]
         if device == .appleWatch, note.source == .appleWatch {
             if files.audioError(at: note.audioURL) == nil {
-                try journal.enqueue(.init(generation: current, payload: metadata.payload), file: note.audioURL)
+                outgoing.append(.init(envelope: .init(generation: current, payload: metadata.payload), file: note.audioURL))
             } else {
-                try journal.enqueue(.init(generation: current, payload: .audioUnavailable(.init(noteID: id, reason: sourceUnavailability(note)))))
+                let payload = ConnectivityEnvelope.Payload.audioUnavailable(.init(noteID: id, reason: sourceUnavailability(note)))
+                outgoing.append(.init(envelope: .init(generation: current, payload: payload)))
             }
         }
-        for attempt in try await store.deliveryAttempts(noteID: id) {
+        for attempt in attempts {
+            let transfer: AttemptTransfer
             if let failure = note.delivery.failedAttempts.first(where: { $0.attempt.id == attempt.id }) {
                 // Error excerpts remain local, even if the HTTP adapter sanitized them.
-                let transfer = AttemptFailure(attempt: failure.attempt, failedAt: failure.failedAt,
-                    reason: failure.reason, retryAfter: failure.retryAfter)
-                try journal.enqueue(.init(generation: current, payload: .attempt(.failed(transfer))))
-            } else { try journal.enqueue(.init(generation: current, payload: .attempt(.started(attempt)))) }
+                transfer = .failed(.init(attempt: failure.attempt, failedAt: failure.failedAt,
+                    reason: failure.reason, retryAfter: failure.retryAfter))
+            } else { transfer = .started(attempt) }
+            outgoing.append(.init(envelope: .init(generation: current, payload: .attempt(transfer))))
         }
-        if let receipt = note.delivery.receipt { try journal.enqueue(.init(generation: current, payload: .receipt(receipt))) }
+        if let receipt = note.delivery.receipt {
+            outgoing.append(.init(envelope: .init(generation: current, payload: .receipt(receipt))))
+        }
         if device == .iphone, note.titleSource == .transcription {
-            try journal.enqueue(.init(generation: current, payload: .title(.init(noteID: id, title: note.title, source: .transcription))))
+            let title = TitleTransfer(noteID: id, title: note.title, source: .transcription)
+            outgoing.append(.init(envelope: .init(generation: current, payload: .title(title))))
         }
-        try await flush()
+        try journal.enqueue(outgoing)
+        return true
     }
 
     /// Keep the source file until the companion confirms its durable handoff.
@@ -432,19 +474,27 @@ public actor ConnectivityMergeService {
 
     public func retryAudio(_ id: NoteID) async throws {
         guard let previous = try await store.note(id: id)?.audioSynchronization else { return }
+        if try await enqueueAudioRetry(id, replacing: previous) { try await flush() }
+    }
+
+    func enqueueAudioRetry(_ id: NoteID, replacing previous: AudioSynchronization) async throws -> Bool {
         var synchronization = AudioSynchronization(status: .retrying, transferCount: 1)
         synchronization.requestID = UUID()
-        guard try await store.replaceAudioSynchronization(previous, with: synchronization, noteID: id) else { return }
+        guard try await store.replaceAudioSynchronization(previous, with: synchronization, noteID: id) else { return false }
         try journal.reconcileAudioRequest(id, generation: generation())
-        try await flush()
+        return true
     }
 
     public func queueDeletion(_ id: NoteID) async throws {
+        try await enqueueDeletion(id)
+        try await flush()
+    }
+
+    func enqueueDeletion(_ id: NoteID) async throws {
         try journal.enqueue(.init(generation: generation(), payload: .deletion(id)))
         try journal.discardNotePayloads(id)
         try removePendingFile(id)
         try await store.acknowledgeDeletion(noteID: id, endpoint: device)
-        try await flush()
     }
 
     public func flush() async throws {
@@ -462,14 +512,15 @@ public actor ConnectivityMergeService {
             if case .acknowledgement = pending.envelope.payload { try journal.acknowledge(pending.envelope.messageID) }
             else { try journal.submitted(pending.envelope.messageID) }
         }
-        if device == .iphone, let revision = try await store.latestConfigurationRevision(),
-           let secret = try await credentials?.credentials(for: revision.id) {
-            let identity = String(current.counter) + current.origin.uuidString + revision.id.rawValue.uuidString
-            if lastConfigurationContext != identity {
-                try transport.updateContext(.init(generation: current, payload: .configuration(revision)), credentials: secret)
-                lastConfigurationContext = identity
-            }
-        }
+        guard device == .iphone, let credentials, let revision = try await store.latestConfigurationRevision() else { return }
+        let identity = String(current.counter) + current.origin.uuidString + revision.id.rawValue.uuidString
+        guard lastConfigurationContext != identity, let secret = try await credentials.credentials(for: revision.id) else { return }
+        let previouslyPublished = lastConfigurationContext
+        guard try await store.latestConfigurationRevision()?.id == revision.id,
+              try generation() == current, lastConfigurationContext == previouslyPublished,
+              lastConfigurationContext != identity, transport.isActivated, transport.isAvailable else { return }
+        try transport.updateContext(.init(generation: current, payload: .configuration(revision)), credentials: secret)
+        lastConfigurationContext = identity
     }
 
     public func activated() async throws {
@@ -487,8 +538,12 @@ public actor ConnectivityMergeService {
     public func completeReceivedFile(_ url: URL) throws { try transport?.completeReceivedFile(url) }
 
     public func retryTransfer(_ id: UUID) async throws {
-        try journal.submitted(id, value: false)
+        try requeueFailedTransfer(id)
         try await flush()
+    }
+
+    func requeueFailedTransfer(_ id: UUID) throws {
+        try journal.submitted(id, value: false)
     }
 
     public func status(recordingPreferencesRevision: UInt64? = nil) throws -> WatchSettingsProjection {

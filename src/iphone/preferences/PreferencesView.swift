@@ -4,6 +4,7 @@ import WhimIPhone
 
 enum SettingsSection: String, CaseIterable, Hashable {
     case webhook, webhookErrors = "webhook-errors", audio, titles, permissions, watch, quickCapture = "quick-capture"
+    var isEditable: Bool { [.webhook, .audio, .titles, .watch].contains(self) }
     var title: String {
         switch self {
         case .quickCapture: "Configure action button"
@@ -115,7 +116,6 @@ struct SettingsSectionView: View {
         _editor = State(initialValue: SettingsEditor(client: model.client, preferences: settings.preferences))
         _errorLog = State(initialValue: WebhookErrorLog(client: model.client))
     }
-    private var isEditable: Bool { [.webhook, .audio, .titles, .watch].contains(section) }
     var body: some View {
         WhimContent(spacing: WhimSpacing.group) {
             content
@@ -131,7 +131,7 @@ struct SettingsSectionView: View {
         .toolbar(.visible, for: .navigationBar)
         .task(id: model.revision) { if section == .webhookErrors { await errorLog.refresh() } }
         .toolbar {
-            if isEditable {
+            if section.isEditable {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save", systemImage: "checkmark") {
                         Task { await editor.save(); await model.refresh() }

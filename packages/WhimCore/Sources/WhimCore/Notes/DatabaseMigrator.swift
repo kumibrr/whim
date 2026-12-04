@@ -78,6 +78,36 @@ enum WhimDatabaseMigrator {
         migrator.registerMigration("v7-configuration-test-errors") { db in
             try db.execute(sql: "CREATE TABLE configuration_test_errors (id TEXT PRIMARY KEY NOT NULL, metadata BLOB NOT NULL)")
         }
+        migrator.registerMigration("v8-audio-cleanup-completion") { db in
+            try db.alter(table: "notes") { table in
+                table.add(column: "audio_cleanup_completed", .boolean).notNull().defaults(to: false)
+            }
+        }
+        migrator.registerMigration("v9-delivery-note-indexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX attempts_by_note ON attempts (note_id, id);
+                CREATE INDEX receipts_by_note ON receipts (note_id);
+                """)
+        }
+        migrator.registerMigration("v10-pending-audio-sync-index") { db in
+            try db.execute(sql: """
+                CREATE INDEX notes_pending_audio_sync ON notes (created_at DESC, id ASC)
+                WHERE audio_synchronization IS NOT NULL
+                """)
+        }
+        migrator.registerMigration("v11-history-order-index") { db in
+            try db.execute(sql: "CREATE INDEX notes_by_creation ON notes (created_at DESC, id ASC)")
+        }
+        migrator.registerMigration("v12-recovery-audio-validation") { db in
+            try db.alter(table: "notes") { table in
+                table.add(column: "audio_validation_version", .blob)
+            }
+        }
+        migrator.registerMigration("v13-audio-waveform") { db in
+            try db.alter(table: "notes") { table in
+                table.add(column: "audio_waveform", .blob)
+            }
+        }
         try migrator.migrate(queue)
     }
 }

@@ -86,8 +86,14 @@ for bundle in [iphone, watch]:
             assert control['openAppWhenRun'] is True, 'iOS 18 must open Whim for the control'
             assert control['allowedTargets'] == [{'type': 1}], 'iPhone control must execute in the main app'
             # LiveActivityIntent routes the recording shortcuts and Live Activity Stop to the app process.
-            for intent in ['RecordWhimIntent', 'StopWhimRecordingIntent']:
+            for intent in ['RecordWhimIntent', 'StopWhimRecordingIntent', 'StopWhimRecordingActivityIntent']:
                 assert 'com.apple.link.systemProtocol.SessionStarting' in metadata_actions[intent]['systemProtocols'], f'{intent} must run in the app process'
+            activity_stop = metadata_actions['StopWhimRecordingActivityIntent']
+            assert activity_stop['openAppWhenRun'] is False
+            assert 'com.apple.link.systemProtocol.AudioRecording' in activity_stop['systemProtocols']
+            assert activity_stop['isDiscoverable'] is False, 'Keep the session-scoped action out of Shortcuts'
+            assert any(parameter['name'] == 'sessionID' and not parameter['isOptional']
+                       for parameter in activity_stop['parameters']), 'Live Activity Stop must require its session ID'
             # IntentModes.background (1) + foreground(.dynamic) (8): prefer
             # background capture while retaining permission recovery in Whim.
             assert metadata_actions['RecordWhimIntent']['supportedModes'] == 9, 'Record must prefer background execution in both bundles'

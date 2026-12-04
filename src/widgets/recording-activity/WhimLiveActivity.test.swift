@@ -7,7 +7,8 @@ import XCTest
 @MainActor final class WhimLiveActivityTests: XCTestCase {
     // Break: the Lock Screen keeps its legacy label and capsule instead of the full voice trace.
     func testLockScreenShowsTheFullWidthWaveformAndCenteredRedStop() throws {
-        let renderer = ImageRenderer(content: RecordingActivityView(state: .init(startedAt: Date()))
+        let renderer = ImageRenderer(content: RecordingActivityView(state: .init(startedAt: Date()),
+            stopIntent: StopWhimRecordingActivityIntent())
             .frame(width: 320).background(.black))
         let image = try XCTUnwrap(renderer.uiImage?.cgImage)
         let pixels = try rgba(image)
@@ -27,7 +28,8 @@ import XCTest
 
     // Break: the bottom region asks for more height than the expanded Island can give it.
     func testExpandedStopCircleFitsInsideTheAvailableBottomRegion() throws {
-        let view = RecordingIslandExpandedView(state: .init(startedAt: Date()))
+        let view = RecordingIslandExpandedView(state: .init(startedAt: Date()),
+            stopIntent: StopWhimRecordingActivityIntent())
         let renderer = ImageRenderer(content: view
             .frame(width: 280, height: 72).clipped().background(.blue))
         let image = try XCTUnwrap(renderer.uiImage?.cgImage)
@@ -54,7 +56,8 @@ import XCTest
     // Break: the Stop circle becomes opaque, disappears, or moves off-center.
     func testExpandedIslandShowsRedStopInTranslucentCircleAtItsCenter() throws {
         let view = RecordingIslandExpandedView(
-            state: .init(startedAt: Date(), power: -160, tone: 0))
+            state: .init(startedAt: Date(), power: -160, tone: 0),
+            stopIntent: StopWhimRecordingActivityIntent())
         let renderer = ImageRenderer(content: view.frame(width: 280, height: 104).background(.blue))
         renderer.scale = 1
         let image = try XCTUnwrap(renderer.uiImage?.cgImage)
@@ -104,7 +107,7 @@ import XCTest
         let session = try await client.startRecording(source: .iphone)
         let view = RecordingIslandExpandedView(
             state: .init(startedAt: session.createdAt, power: -12, tone: 0.7),
-            stopIntent: StopWhimRecordingIntent(runtime: runtime))
+            stopIntent: StopWhimRecordingActivityIntent(sessionID: session.sessionID, runtime: runtime))
         _ = try await view.stopIntent.perform()
         _ = try await view.stopIntent.perform()
         let active = try await client.activeRecording()
@@ -112,6 +115,29 @@ import XCTest
         XCTAssertNil(active)
         XCTAssertEqual(notes.count, 1)
         XCTAssertEqual(notes.first?.id.rawValue.uuidString.lowercased(), session.noteID)
+    }
+
+    func testStopFromOldActivityDoesNotStopANewRecording() async throws {
+        let fixture = try WhimFacadeHarness()
+        defer { fixture.remove() }
+        let permissions = MutablePermissions()
+        await permissions.grant()
+        let client = fixture.makeService(permissions: permissions)
+        let runtime = WhimRuntime(make: { client })
+        let first = try await client.startRecording(source: .iphone)
+        _ = try await client.stopRecording()
+        let second = try await client.startRecording(source: .iphone)
+        let view = RecordingIslandExpandedView(
+            state: .init(startedAt: first.createdAt),
+            stopIntent: StopWhimRecordingActivityIntent(sessionID: first.sessionID, runtime: runtime))
+
+        _ = try await view.stopIntent.perform()
+
+        let current = try await client.activeRecording()
+        XCTAssertEqual(current?.sessionID, second.sessionID)
+        let notes = try await client.listNotes(filter: .all)
+        XCTAssertEqual(notes.map { $0.id.rawValue.uuidString.lowercased() }, [first.noteID])
+        try await client.discardRecording()
     }
 
     private func waveform(power: Double, tone: Double, size: CGSize) throws -> Data {

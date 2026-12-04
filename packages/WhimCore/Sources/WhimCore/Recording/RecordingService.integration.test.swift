@@ -108,6 +108,73 @@ final class RecordingServiceIntegrationTests: XCTestCase {
         }
     }
 
+    func testCaptureStartsWithRequiredActivityWhileStaleActivityIsEnding() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try SQLiteWhimStore.open(at: root.appendingPathComponent("whim.sqlite"))
+        let files = try AudioFileStore(root: root.appendingPathComponent("Audio"), closeWriter: { _ in })
+        let stale = RecordingSessionID()
+        let ending = expectation(description: "ActivityKit has begun ending the stale activity")
+        let system = SignalActivitySystem(stale: stale, endingStale: ending)
+        let activity = LiveActivityAdapter(system: system)
+        let recorder = FixtureAudioRecorder()
+        let service = RecordingService(recorder: recorder, store: store, files: files, activity: activity)
+        let started = expectation(description: "Capture starts before stale activity cleanup completes")
+        let capture = Task {
+            await activity.beginStartupCleanup()
+            let session = try await service.start(source: .iphone)
+            let starts = await recorder.startCount
+            let activities = await system.sessions()
+            XCTAssertEqual(starts, 1)
+            XCTAssertTrue(activities.contains(session.sessionID))
+            XCTAssertTrue(activities.contains(stale))
+            started.fulfill()
+            return session
+        }
+        await fulfillment(of: [ending, started], timeout: 2)
+        await system.resumeStaleEnd()
+        let session = try await capture.value
+        await activity.reconcile(activeSessionID: session.sessionID)
+        let activities = await system.sessions()
+        XCTAssertEqual(activities, [session.sessionID])
+        try await service.discard()
+    }
+
+    func testStopReturnsSavedNoteWhileLiveActivityDismissalIsSuspended() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try SQLiteWhimStore.open(at: root.appendingPathComponent("whim.sqlite"))
+        let files = try AudioFileStore(root: root.appendingPathComponent("Audio"), closeWriter: { _ in })
+        let system = SignalActivitySystem()
+        let activity = LiveActivityAdapter(system: system)
+        let service = RecordingService(recorder: FixtureAudioRecorder(), store: store, files: files, activity: activity)
+        let first = try await service.start(source: .iphone)
+        let dismissing = expectation(description: "The operating system has begun dismissing the activity")
+        await system.holdEnd(first.sessionID, until: dismissing)
+        let saved = expectation(description: "Stop returns a durable Note and releases the recorder")
+        let stopping = Task {
+            let note = try await service.stop()
+            XCTAssertEqual(note?.id, first.noteID)
+            let persisted = try await store.note(id: first.noteID)
+            XCTAssertEqual(persisted?.id, first.noteID)
+            let active = await service.snapshot()
+            XCTAssertNil(active)
+            let second = try await service.start(source: .iphone)
+            XCTAssertNotEqual(second.sessionID, first.sessionID)
+            saved.fulfill()
+            return second
+        }
+        await fulfillment(of: [dismissing, saved], timeout: 1)
+        await system.resumeStaleEnd()
+        let second = try await stopping.value
+        await activity.end(sessionID: first.sessionID)
+        let sessions = await system.sessions()
+        XCTAssertEqual(sessions, [second.sessionID])
+        try await service.discard()
+    }
+
     func testRecordingOwnsOneActivityUntilStop() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -252,7 +319,15 @@ private actor SignalActivitySystem: RecordingActivitySystem {
     private var suspended: Bool
     private var updateWaiter: CheckedContinuation<Void, Never>?
     private var measurementWaiter: CheckedContinuation<Void, Never>?
-    init(suspend: Bool = false) { suspended = suspend }
+    private var stale: RecordingSessionID?
+    private var endingStale: XCTestExpectation?
+    private var staleEndWaiter: CheckedContinuation<Void, Never>?
+    init(suspend: Bool = false, stale: RecordingSessionID? = nil, endingStale: XCTestExpectation? = nil) {
+        suspended = suspend
+        self.stale = stale
+        self.endingStale = endingStale
+        if let stale { active = [stale] }
+    }
     func waitForMeasurement() async {
         guard measurements.isEmpty else { return }
         await withCheckedContinuation { measurementWaiter = $0 }
@@ -263,6 +338,10 @@ private actor SignalActivitySystem: RecordingActivitySystem {
         updateWaiter = nil
     }
     func sessions() -> [RecordingSessionID] { active }
+    func holdEnd(_ sessionID: RecordingSessionID, until started: XCTestExpectation) {
+        stale = sessionID
+        endingStale = started
+    }
     func request(_ recording: RecordingSnapshot) { active.append(recording.sessionID) }
     func update(sessionID: RecordingSessionID, signal: RecordingSignal) async {
         measurements.append(signal)
@@ -271,5 +350,19 @@ private actor SignalActivitySystem: RecordingActivitySystem {
         measurementWaiter = nil
         if suspended { await withCheckedContinuation { updateWaiter = $0 } }
     }
-    func end(_ sessionID: RecordingSessionID) { active.removeAll { $0 == sessionID } }
+    func end(_ sessionID: RecordingSessionID) async {
+        if sessionID == stale, let endingStale {
+            self.endingStale = nil
+            await withCheckedContinuation {
+                staleEndWaiter = $0
+                endingStale.fulfill()
+            }
+        }
+        active.removeAll { $0 == sessionID }
+    }
+    func resumeStaleEnd() {
+        endingStale = nil
+        staleEndWaiter?.resume()
+        staleEndWaiter = nil
+    }
 }

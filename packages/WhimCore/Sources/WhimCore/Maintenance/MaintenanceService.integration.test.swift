@@ -1,8 +1,69 @@
 import Foundation
+import GRDB
 import XCTest
 @testable import WhimCore
 
 final class MaintenanceServiceTests: XCTestCase {
+    func testRetentionSkipsAudioCleanupThatAlreadyFinished() async throws {
+        let durability = MaintenanceDurability()
+        let h = try MaintenanceHarness(policy: .immediately, durability: durability)
+        defer { h.remove() }
+        let note = try await h.note(sent: true)
+        let maintenance = MaintenanceService(store: h.store, files: h.files, preferences: h.preferences)
+        let directory = note.audioURL.deletingLastPathComponent()
+        let first = try await maintenance.run(now: h.receivedAt)
+        let syncs = durability.directorySyncCount(at: directory)
+
+        let reopened = try SQLiteWhimStore.open(at: h.databaseURL)
+        let second = try await MaintenanceService(store: reopened, files: h.files, preferences: h.preferences)
+            .run(now: h.receivedAt)
+
+        XCTAssertEqual(first, [note.id])
+        XCTAssertTrue(second.isEmpty)
+        XCTAssertEqual(durability.directorySyncCount(at: directory), syncs)
+
+        let recovery = RecoveryScanner(store: reopened, files: h.files)
+        try await recovery.scan()
+        XCTAssertEqual(durability.directorySyncCount(at: directory), syncs)
+
+        try Data("Leftover expired audio".utf8).write(to: note.audioURL)
+        try await recovery.scan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: note.audioURL.path))
+        let reloaded = try await reopened.note(id: note.id)
+        XCTAssertNotNil(reloaded?.audioExpiredAt)
+    }
+
+    func testRetentionRetriesDirectorySyncWhenUnlinkAlreadySucceeded() async throws {
+        let durability = MaintenanceDurability()
+        let h = try MaintenanceHarness(policy: .immediately, durability: durability)
+        defer { h.remove() }
+        let note = try await h.note(sent: true)
+        let directory = note.audioURL.deletingLastPathComponent()
+        durability.failNextDirectorySync(at: directory)
+        do {
+            try await MaintenanceService(store: h.store, files: h.files, preferences: h.preferences).run(now: h.receivedAt)
+            XCTFail("The failed durability operation must be reported")
+        } catch let error as POSIXError { XCTAssertEqual(error.code, .EIO) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: note.audioURL.path))
+        let interrupted = try await h.store.note(id: note.id)
+        XCTAssertNotNil(interrupted?.audioExpiredAt)
+        let syncs = durability.directorySyncCount(at: directory)
+
+        // A pre-upgrade database can have an expiry timestamp without a durable directory sync.
+        let priorSchema = try DatabaseQueue(path: h.databaseURL.path)
+        try await priorSchema.write { db in
+            try db.execute(sql: "ALTER TABLE notes DROP COLUMN audio_cleanup_completed")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = ?", arguments: ["v8-audio-cleanup-completion"])
+        }
+
+        let reopened = try SQLiteWhimStore.open(at: h.databaseURL)
+        let maintenance = MaintenanceService(store: reopened, files: h.files, preferences: h.preferences)
+        try await maintenance.run(now: h.receivedAt)
+        XCTAssertEqual(durability.directorySyncCount(at: directory), syncs + 1)
+        try await maintenance.run(now: h.receivedAt)
+        XCTAssertEqual(durability.directorySyncCount(at: directory), syncs + 1)
+    }
+
     func testSchedulingFailureStillReturnsExpiredNotesForPublication() async throws {
         let h = try MaintenanceHarness(policy: .immediately)
         defer { h.remove() }
@@ -192,13 +253,26 @@ private struct MaintenanceHarness {
 private final class MaintenanceDurability: FileDurability, @unchecked Sendable {
     private let lock = NSLock()
     private var paths: Set<String> = []
+    private var directorySyncs: [String: Int] = [:]
+    private var pendingFailure: String?
     var deliveredPaths: Set<String> { lock.withLock { paths } }
     func protect(_ url: URL, as protection: AudioProtection) throws {
         try SystemFileDurability().protect(url, as: protection)
         if case .delivered = protection { _ = lock.withLock { paths.insert(url.path) } }
     }
     func synchronizeFile(at url: URL) throws { try SystemFileDurability().synchronizeFile(at: url) }
-    func synchronizeDirectory(at url: URL) throws { try SystemFileDurability().synchronizeDirectory(at: url) }
+    func directorySyncCount(at url: URL) -> Int { lock.withLock { directorySyncs[url.path, default: 0] } }
+    func failNextDirectorySync(at url: URL) { lock.withLock { pendingFailure = url.path } }
+    func synchronizeDirectory(at url: URL) throws {
+        try lock.withLock {
+            directorySyncs[url.path, default: 0] += 1
+            if pendingFailure == url.path {
+                pendingFailure = nil
+                throw POSIXError(.EIO)
+            }
+        }
+        try SystemFileDurability().synchronizeDirectory(at: url)
+    }
 }
 
 private actor MaintenancePreferences: PreferenceStoring {

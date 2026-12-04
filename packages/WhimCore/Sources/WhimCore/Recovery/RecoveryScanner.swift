@@ -24,7 +24,7 @@ public struct RecoveryScanner: Sendable {
     public func inventory() async throws -> Inventory {
         let deletions = try await store.deletions()
         let sessions = try await store.recordingSessions()
-        let notes = try await store.listNotes(filter: .all).map(\.id)
+        let notes = try await store.audioRecoveryNoteIDs()
         return try Inventory(deletions: deletions, notes: notes,
             durable: files.durableNoteIDs(), sessions: sessions)
     }
@@ -39,25 +39,40 @@ public struct RecoveryScanner: Sendable {
             try files.delete(noteID: deletion.noteID)
             if let sessionID = deletion.recordingSessionID { try files.deleteTemporary(sessionID: sessionID) }
         }
+        var verifiedVersions: [NoteID: Data] = [:]
+        let decoder = JSONDecoder(), encoder = JSONEncoder()
         for id in inventory.notes {
             try Task.checkCancellation()
             guard let ownership = try files.claimOwnership(noteID: id) else { continue }
             defer { withExtendedLifetime(ownership) {} }
-            guard let note = try await store.note(id: id), note.localError == nil, note.audioSynchronization == nil else { continue }
-            if note.audioExpiredAt != nil {
-                try files.delete(noteID: id)
+            guard let audio = try await store.localAudioState(noteID: id) else { continue }
+            if audio.expired {
+                try await finishExpiry(of: id)
                 continue
             }
-            if let error = files.audioError(at: note.audioURL) {
-                try await store.recordLocalError(error, noteID: note.id)
+            let version = ReadableAudioVersion.read(at: audio.url)
+            if let version, version.matchesStoredValidation(audio.verifiedVersion, decoder: decoder) { continue }
+            if let error = files.audioError(at: audio.url) {
+                try await store.recordLocalError(error, noteID: id)
+            } else if let version, ReadableAudioVersion.read(at: audio.url) == version {
+                verifiedVersions[id] = try? encoder.encode(version)
             }
         }
+        // Previously verified audio still works if storing the cache is interrupted.
+        if !verifiedVersions.isEmpty { try? await store.recordVerifiedRecoveryAudio(verifiedVersions) }
         let deleted = Set(try await store.deletions().map(\.noteID))
-        for noteID in inventory.durable where !deleted.contains(noteID) {
+        let knownNotes = Set(inventory.notes)
+        for noteID in inventory.durable where !deleted.contains(noteID) && !knownNotes.contains(noteID) {
             try Task.checkCancellation()
             guard let ownership = try files.claimOwnership(noteID: noteID) else { continue }
             defer { withExtendedLifetime(ownership) {} }
-            guard try await store.note(id: noteID) == nil else { continue }
+            if let note = try await store.note(id: noteID) {
+                // A file can still be present for an expiry that was already recorded as complete.
+                if note.audioExpiredAt != nil, note.localError == nil, note.audioSynchronization == nil {
+                    try await finishExpiry(of: noteID)
+                }
+                continue
+            }
             let existingSession = inventory.sessions.first { $0.noteID == noteID }
             let audio: FinalizedAudio
             do {
@@ -98,6 +113,11 @@ public struct RecoveryScanner: Sendable {
                 title: "Recovered recording", titleSource: .recovered, createdAt: session.createdAt,
                 duration: audio.duration, source: session.source, captureOutcome: .recovered, requiresReview: true, audioURL: audio.url))
         }
+    }
+
+    private func finishExpiry(of noteID: NoteID) async throws {
+        try files.delete(noteID: noteID)
+        try? await store.markAudioCleanupCompleted(noteID: noteID)
     }
 
     private func saveDurableRecoveryError(noteID: NoteID, session: RecordingSession?) async throws {

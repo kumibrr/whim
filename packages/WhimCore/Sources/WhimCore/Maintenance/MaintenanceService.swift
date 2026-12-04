@@ -18,16 +18,18 @@ public struct MaintenanceService: Sendable {
         let policy = try await preferences.load().retentionPolicy
         var expired: [NoteID] = []
         var nextWork: BackgroundWork?
-        for projection in try await store.listNotes(filter: .sent) {
+        for id in try await store.retentionNoteIDs() {
             try Task.checkCancellation()
-            guard let ownership = try files.claimOwnership(noteID: projection.id) else { continue }
+            guard let ownership = try files.claimOwnership(noteID: id) else { continue }
             defer { withExtendedLifetime(ownership) {} }
-            guard let note = try await store.note(id: projection.id),
+            guard let note = try await store.note(id: id),
                   let receipt = note.delivery.receipt, !note.requiresReview, note.audioSynchronization == nil else { continue }
             let deadline = policy == .never ? nil : receipt.receivedAt.addingTimeInterval(Double(policy.rawValue) * 86_400)
             if !noteIDs.contains(note.id), note.audioExpiredAt != nil || deadline.map({ $0 <= now }) == true {
                 if try await store.markAudioExpired(noteID: note.id, at: now) {
                     try files.delete(noteID: note.id)
+                    // If the completion marker cannot be saved, the next pass can retry.
+                    try? await store.markAudioCleanupCompleted(noteID: note.id)
                     if note.audioExpiredAt == nil { expired.append(note.id) }
                 }
             } else if note.audioExpiredAt == nil, note.localError == nil {
@@ -38,12 +40,9 @@ public struct MaintenanceService: Sendable {
                 }
             }
         }
-        for projection in try await store.listNotes(filter: .all) {
+        for note in try await store.automaticDeliveryNotes() {
             try Task.checkCancellation()
-            guard projection.workflowError == nil,
-                  projection.status == .queued || projection.status == .sending else { continue }
-            guard let note = try await store.note(id: projection.id), note.isDeliveryEligible,
-                  let revision = try await store.configurationRevision(for: note.id) else { continue }
+            guard let revision = try await store.configurationRevision(for: note.id) else { continue }
             let failures = note.delivery.failedAttempts.filter {
                 $0.attempt.device == device && $0.attempt.configurationRevisionID == revision.id
                     && $0.attempt.retryCycle == note.delivery.currentRetryCycle

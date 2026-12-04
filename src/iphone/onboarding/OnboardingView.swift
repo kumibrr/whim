@@ -80,7 +80,7 @@ struct OnboardingView: View {
     }
     private func move(to destination: Int) {
         Task {
-            if step == 1 { await webhook.saveIfNeeded(); await model.refresh() }
+            if step == 1 { await webhook.saveIfNeeded() }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                 if setupOnly { upgradeStep = destination } else { savedStep = destination }
             }

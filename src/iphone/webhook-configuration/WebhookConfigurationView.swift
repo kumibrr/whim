@@ -30,7 +30,7 @@ struct WebhookConfigurationView: View {
                 if !compact { addHeaderButton }
                 Button {
                     focused = nil
-                    Task { await editor.test(saveChanges: compact); await model.refresh() }
+                    Task { await editor.test(saveChanges: compact) }
                 } label: {
                     Label {
                         Text("Test webhook")

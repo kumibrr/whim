@@ -28,13 +28,18 @@ public struct WebhookConfigurationService: Sendable {
     }
 
     public func save(_ input: WebhookConfigurationInput, now: Date = Date()) async throws -> ConfigurationSaveCounts {
+        try await saveTrackingSetupChanges(input, now: now).counts
+    }
+
+    func saveTrackingSetupChanges(_ input: WebhookConfigurationInput, now: Date = Date()) async throws
+        -> (counts: ConfigurationSaveCounts, awaitingSetup: Set<NoteID>) {
         let validation = WebhookValidator.validate(input, now: now)
         guard let validated = validation.value else { throw WebhookConfigurationSaveError.invalid(validation.errors) }
-        let notes = try await store.listNotes(filter: .all)
-        let unsent = notes.filter { $0.status != .sent }
+        let unsent = try await store.unsentNoteProjections()
+        let awaitingSetup = Set(unsent.lazy.filter { $0.status == .setupRequired }.map(\.id))
         let result = ConfigurationSaveCounts(unsent: unsent.count,
             failed: unsent.count { $0.status == .failed },
-            awaitingSetup: unsent.count { $0.status == .setupRequired })
+            awaitingSetup: awaitingSetup.count)
         try await credentialStore.save(validated.credentials, for: validated.revision.id)
         do {
             try await store.saveConfigurationRevision(validated.revision)
@@ -42,6 +47,6 @@ public struct WebhookConfigurationService: Sendable {
             try? await credentialStore.remove(for: validated.revision.id)
             throw error
         }
-        return result
+        return (result, awaitingSetup)
     }
 }

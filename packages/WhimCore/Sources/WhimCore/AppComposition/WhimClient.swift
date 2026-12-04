@@ -17,6 +17,8 @@ public protocol WhimClient: Sendable {
     func stopRecording() async throws -> NoteProjection?
     func discardRecording() async throws
     func listNotes(filter: NoteFilter) async throws -> [NoteProjection]
+    /// The newest local Notes in History order, up to the requested count.
+    func recentNotes(limit: Int) async throws -> [NoteProjection]
     func note(id: NoteID) async throws -> NoteDetailProjection?
     func retry(noteID: NoteID) async throws
     func retryAllFailed() async throws -> Int
@@ -41,6 +43,10 @@ public protocol WhimClient: Sendable {
 }
 
 public extension WhimClient {
+    func recentNotes(limit: Int) async throws -> [NoteProjection] {
+        guard limit > 0 else { return [] }
+        return Array(try await listNotes(filter: .all).prefix(limit))
+    }
     func maintain() async throws {}
     func startup() async throws -> StartupProjection {
         let settings = try await settings()
@@ -214,8 +220,12 @@ public struct WebhookErrorProjection: Codable, Equatable, Sendable {
     }
 
     public init(note: Note, failure: AttemptFailure) {
+        self.init(noteID: note.id, noteTitle: note.title, failure: failure)
+    }
+
+    init(noteID: NoteID, noteTitle: String, failure: AttemptFailure) {
         attemptID = failure.attempt.id.rawValue.uuidString.lowercased()
-        noteID = note.id.rawValue.uuidString.lowercased(); noteTitle = note.title
+        self.noteID = noteID.rawValue.uuidString.lowercased(); self.noteTitle = noteTitle
         device = failure.attempt.device == .iphone ? .iphone : .appleWatch
         failedAt = failure.failedAt; destination = .init(failure.attempt.endpoint)
         failureReason = failure.reason.externalRawValue; responseStatusCode = failure.reason.statusCode
@@ -352,6 +362,7 @@ public struct WhimEvent: Codable, Equatable, Sendable {
         case noteDeleted = "note.deleted"
         case notesReset = "notes.reset"
         case settingsChanged = "settings.changed"
+        case webhookErrorsChanged = "webhook_errors.changed"
     }
     public let schemaVersion: Int
     public let sequence: UInt64

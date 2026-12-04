@@ -6,14 +6,14 @@ import WhimCore
 struct WhimLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RecordingActivityAttributes.self) { context in
-            RecordingActivityView(state: context.state)
+            RecordingActivityView(state: context.state, stopIntent: stopAction(context.attributes))
                 .activityBackgroundTint(.black)
                 .activitySystemActionForegroundColor(.white)
                 .widgetURL(URL(string: "whim://recording"))
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Button(intent: StopWhimRecordingIntent()) {
+                    Button(intent: stopAction(context.attributes)) {
                         timer(context.state.startedAt)
                             .font(.title2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.red)
@@ -24,7 +24,7 @@ struct WhimLiveActivity: Widget {
                     .accessibilityHint("Stops recording and saves the Note")
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    RecordingIslandExpandedView(state: context.state)
+                    RecordingIslandExpandedView(state: context.state, stopIntent: stopAction(context.attributes))
                 }
             } compactLeading: {
                 timer(context.state.startedAt)
@@ -40,11 +40,15 @@ struct WhimLiveActivity: Widget {
         }
         .supplementalActivityFamilies([.small, .medium])
     }
+
+    private func stopAction(_ attributes: RecordingActivityAttributes) -> StopWhimRecordingActivityIntent {
+        StopWhimRecordingActivityIntent(sessionID: attributes.sessionID.rawValue.uuidString)
+    }
 }
 /// The whole expanded content, including its padding, is the Stop action.
 struct RecordingIslandExpandedView: View {
     let state: RecordingActivityContent
-    var stopIntent = StopWhimRecordingIntent()
+    let stopIntent: StopWhimRecordingActivityIntent
 
     var body: some View {
         Button(intent: stopIntent) {
@@ -86,7 +90,7 @@ private struct RecordingWaveformControls: View {
 
 struct RecordingActivityView: View {
     let state: RecordingActivityContent
-    var stopIntent = StopWhimRecordingIntent()
+    let stopIntent: StopWhimRecordingActivityIntent
     @Environment(\.activityFamily) private var family
     var body: some View {
         Button(intent: stopIntent) {

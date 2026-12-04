@@ -13,17 +13,26 @@ public actor LiveActivityAdapter: RecordingActivityManaging {
     private let system: any RecordingActivitySystem
     private let clock: any Clock
     private var lastPublication: [RecordingSessionID: (date: Date, signal: RecordingSignal)] = [:]
+    private var endings: [RecordingSessionID: Task<Void, Never>] = [:]
     public init(system: any RecordingActivitySystem, clock: any Clock = SystemClock()) {
         self.system = system
         self.clock = clock
     }
     public func start(_ recording: RecordingSnapshot) async throws {
-        await reconcile(activeSessionID: recording.sessionID)
-        guard !(await system.sessions()).contains(recording.sessionID) else { return }
-        try await system.request(recording)
+        let sessions = await system.sessions()
+        let staleEndings = sessions.filter { $0 != recording.sessionID }.map(beginEnding)
+        guard !sessions.contains(recording.sessionID) else { return }
+        do {
+            try await system.request(recording)
+        } catch {
+            guard !staleEndings.isEmpty else { throw error }
+            // An old activity can occupy a system slot needed by this request.
+            for ending in staleEndings { await ending.value }
+            try await system.request(recording)
+        }
     }
     public func update(sessionID: RecordingSessionID, signal: RecordingSignal) async {
-        guard await system.sessions().contains(sessionID) else { return }
+        guard await system.sessions().contains(sessionID), endings[sessionID] == nil else { return }
         let now = clock.now
         if let last = lastPublication[sessionID],
            last.signal == signal || now.timeIntervalSince(last.date) < 0.2 { return }
@@ -31,10 +40,26 @@ public actor LiveActivityAdapter: RecordingActivityManaging {
         await system.update(sessionID: sessionID, signal: signal)
     }
     public func end(sessionID: RecordingSessionID) async {
-        lastPublication[sessionID] = nil
-        await system.end(sessionID)
+        await beginEnding(sessionID).value
+    }
+    public func scheduleEnd(sessionID: RecordingSessionID) {
+        _ = beginEnding(sessionID)
+    }
+    func beginStartupCleanup() async {
+        for session in await system.sessions() { _ = beginEnding(session) }
     }
     public func reconcile(activeSessionID: RecordingSessionID?) async {
         for session in await system.sessions() where session != activeSessionID { await end(sessionID: session) }
+    }
+
+    private func beginEnding(_ sessionID: RecordingSessionID) -> Task<Void, Never> {
+        if let ending = endings[sessionID] { return ending }
+        lastPublication[sessionID] = nil
+        let ending = Task {
+            await system.end(sessionID)
+            endings[sessionID] = nil
+        }
+        endings[sessionID] = ending
+        return ending
     }
 }
