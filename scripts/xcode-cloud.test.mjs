@@ -97,14 +97,29 @@ test('native hook fixture isolates its context from the enclosing Cloud action',
   }
 });
 
-test('post-build checks all embedded bundles in the actual native archive', async () => {
-  const { calls, result } = await phase('post', { CI_XCODEBUILD_ACTION: 'archive', CI_XCODEBUILD_EXIT_CODE: '0', CI_ARCHIVE_PATH: '/cloud/native.xcarchive' });
-  await result;
-  assert.deepEqual(calls.map(c => c.args), [
-    ['scripts/check-release-fixtures.sh', '/cloud/native.xcarchive/Products/Applications/whim.app'],
-    ['scripts/check-release-privacy.sh', '/cloud/native.xcarchive/Products/Applications/whim.app'],
-    ['scripts/check-release-metadata.sh', '/cloud/native.xcarchive/Products/Applications/whim.app'],
-  ]);
+test('post-build checks all embedded bundles in the actual native archive and uploads GlitchTip symbols', async () => {
+  const archive = await mkdtemp(join(tmpdir(), 'whim-cloud-archive-'));
+  try {
+    await mkdir(join(archive, 'dSYMs', 'whim.app.dSYM'), { recursive: true });
+    const { calls, result } = await phase('post', {
+      CI_XCODEBUILD_ACTION: 'archive',
+      CI_XCODEBUILD_EXIT_CODE: '0',
+      CI_ARCHIVE_PATH: archive,
+      GLITCHTIP_URL: 'https://glitchtip.example.com',
+      GLITCHTIP_AUTH_TOKEN: 'tok_test',
+      GLITCHTIP_ORG: 'whim',
+      GLITCHTIP_PROJECT: 'whim-app',
+    });
+    await result;
+    assert.deepEqual(calls.map(c => c.args), [
+      ['scripts/check-release-fixtures.sh', join(archive, 'Products/Applications/whim.app')],
+      ['scripts/check-release-privacy.sh', join(archive, 'Products/Applications/whim.app')],
+      ['scripts/check-release-metadata.sh', join(archive, 'Products/Applications/whim.app')],
+      ['debug-files', 'upload', '--include-sources', join(archive, 'dSYMs')],
+    ]);
+  } finally {
+    await rm(archive, { recursive: true, force: true });
+  }
 });
 
 for (const env of [

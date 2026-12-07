@@ -19,5 +19,7 @@
 	</array>
 	<key>WKRunsIndependentlyOfCompanionApp</key>
 	<true/>
+	<key>WhimGlitchTipDSN</key>
+	<string>$(WHIM_GLITCHTIP_DSN)</string>
 </dict>
 </plist>

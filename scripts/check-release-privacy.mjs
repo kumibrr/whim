@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const excluded = new Set(['.build', 'build', 'node_modules', 'Pods', '.git']);
-const disallowed = /\bimport\s+(?:Sentry|FirebaseAnalytics|FirebaseCrashlytics|AmplitudeSwift|Amplitude|Mixpanel|Segment|Analytics)\b|@sentry\/|mixpanel-swift|amplitude-swift|analytics-swift|sentry-cocoa|@segment\/analytics|firebase\/analytics|["'](?:sentry|mixpanel|amplitude|analytics-node|@amplitude\/[^"']*)["']/i;
+const disallowed = /\bimport\s+(?:FirebaseAnalytics|FirebaseCrashlytics|AmplitudeSwift|Amplitude|Mixpanel|Segment|Analytics)\b|mixpanel-swift|amplitude-swift|analytics-swift|@segment\/analytics|firebase\/analytics|["'](?:mixpanel|amplitude|analytics-node|@amplitude\/[^"']*)["']/i;
 async function files(root, relative) {
   let entries;
   try { entries = await readdir(join(root, relative), { withFileTypes: true }); }
@@ -36,7 +36,13 @@ export async function checkReleasePrivacy(root = process.cwd(), app) {
         'import json,plistlib,sys; print(json.dumps(plistlib.load(open(sys.argv[1], "rb"))))',
         path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
       if (manifest.NSPrivacyTracking !== false || (manifest.NSPrivacyTrackingDomains ?? []).length) errors.push(`${path}: tracking must be disabled`);
-      if (!Array.isArray(manifest.NSPrivacyCollectedDataTypes) || manifest.NSPrivacyCollectedDataTypes.length) errors.push(`${path}: unexpected app-operator data collection`);
+      if (!Array.isArray(manifest.NSPrivacyCollectedDataTypes) || manifest.NSPrivacyCollectedDataTypes.some(item =>
+        item?.NSPrivacyCollectedDataType !== 'NSPrivacyCollectedDataTypeCrashData' ||
+        item?.NSPrivacyCollectedDataTypeLinked !== false ||
+        item?.NSPrivacyCollectedDataTypeTracking !== false ||
+        !Array.isArray(item?.NSPrivacyCollectedDataTypePurposes) ||
+        item.NSPrivacyCollectedDataTypePurposes.some(p => p !== 'NSPrivacyCollectedDataTypePurposeAppFunctionality')
+      )) errors.push(`${path}: unexpected app-operator data collection`);
       const reasons = new Map((manifest.NSPrivacyAccessedAPITypes ?? []).map(item => [item.NSPrivacyAccessedAPIType, item.NSPrivacyAccessedAPITypeReasons]));
       for (const [category, required] of Object.entries({
         UserDefaults: ['CA92.1', '1C8F.1'], FileTimestamp: ['C617.1'], SystemBootTime: ['35F9.1'],
