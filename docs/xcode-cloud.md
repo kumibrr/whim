@@ -33,6 +33,9 @@ Primary repository: `https://github.com/kumibrr/whim.git`. Workspace: `ios/Whim.
 
 - Replace Tag Changes with Branch Changes matching branches **beginning with `release-build/`**. Remove every tag-based start condition. Do not point it at `release-preparation/` or original tags.
 - Keep a single iOS Archive action, scheme `Whim`, App Store Connect distribution preparation, and the existing Internal TestFlight post-action. Whim embeds the Watch app and both extensions.
+- Configure the GlitchTip environment variables in Xcode Cloud for Release archives:
+  - `WHIM_GLITCHTIP_DSN`: injected at build time into `Info.plist` (`WhimGlitchTipDSN`) across the iPhone app, Watch app, and extensions.
+  - `GLITCHTIP_URL`, `GLITCHTIP_AUTH_TOKEN` (secret), `GLITCHTIP_ORG`, and `GLITCHTIP_PROJECT`: used by `ci_post_xcodebuild.sh` (`scripts/upload-glitchtip-symbols.mjs`) to upload `.dSYM` bundles from `CI_ARCHIVE_PATH/dSYMs` via `sentry-cli debug-files upload`.
 - Keep clean builds. No signing secrets are placed in Actions; Cloud manages signing/build numbers.
 
 **PR CI**:

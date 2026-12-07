@@ -84,5 +84,7 @@
 	<array>
 		<string>app.whim.maintenance</string>
 	</array>
+	<key>WhimGlitchTipDSN</key>
+	<string>$(WHIM_GLITCHTIP_DSN)</string>
 </dict>
 </plist>

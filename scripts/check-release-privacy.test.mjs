@@ -21,9 +21,9 @@ test('privacy gate rejects tracking SDK imports and missing App Group reason', a
     await mkdir(join(root, 'src'), { recursive: true });
     const path = join(root, 'ios/whim/PrivacyInfo.xcprivacy');
     await writeFile(path, manifest);
-    await writeFile(join(root, 'src/App.swift'), 'let amplitude = 0.5\n');
+    await writeFile(join(root, 'src/App.swift'), 'import Sentry\nlet amplitude = 0.5\n');
     assert.deepEqual(await checkReleasePrivacy(root), []);
-    for (const source of ['import Sentry\n', 'import Mixpanel\nMixpanel.initialize(token: \"fixture\")', 'import Segment\n', 'import Amplitude\n']) {
+    for (const source of ['import FirebaseAnalytics\n', 'import Mixpanel\nMixpanel.initialize(token: \"fixture\")', 'import Segment\n', 'import Amplitude\n']) {
       await writeFile(join(root, 'src/App.swift'), source);
       assert.ok((await checkReleasePrivacy(root)).some(error => error.includes('src/App.swift')), source);
     }

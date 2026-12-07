@@ -2,7 +2,11 @@
 
 Last updated: October 4, 2026. This policy covers Whim for iPhone and Apple Watch, version 1.
 
-Whim records voice Notes, stores them on your devices, and delivers them to a webhook you choose. Whim does not require an account or operate an application backend or hosted audio-storage service. The app does not include advertising, tracking, analytics, diagnostics uploads, or usage telemetry. The developer does not receive your Notes through a Whim-operated service.
+Whim records voice Notes, stores them on your devices, and delivers them to a webhook you choose. Whim does not require an account or operate an application backend or hosted audio-storage service. The app does not include advertising, tracking, analytics, or usage telemetry. The developer does not receive your Notes through a Whim-operated service.
+
+## Crash and error reporting
+
+Release builds of Whim include optional crash and error reporting via GlitchTip (using the Sentry Cocoa SDK) to help diagnose crashes and bugs. It is enabled by default in Release builds and can be disabled at any time in Whim's Settings under **Diagnostics → Crash and error reporting** (or reset via Reset Whim). Reports are not linked to your identity, are not used for tracking, and never include audio recordings, Note titles, transcripts, or webhook credentials.
 
 ## Information stored on your devices
 
