@@ -36,6 +36,7 @@ struct RecordWhimIntent: AppIntent {
     init() {}
     init(runtime: WhimRuntime) { self.runtime = runtime }
     func perform() async throws -> some IntentResult {
+        GlitchTipReporter.shared.configure()
         #if WHIM_WIDGET_EXTENSION
         try requireRecordingHostProcess()
         return .result()

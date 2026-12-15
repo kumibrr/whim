@@ -7,5 +7,7 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.widgetkit-extension</string>
 	</dict>
+	<key>WhimGlitchTipDSN</key>
+	<string>$(WHIM_GLITCHTIP_DSN)</string>
 </dict>
 </plist>
