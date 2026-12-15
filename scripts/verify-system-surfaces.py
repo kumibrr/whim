@@ -42,6 +42,7 @@ for target, platform, bundle, suffix, group in [
 assert plist(iphone / 'Info.plist')['NSSupportsLiveActivities'] is True
 assert 'processing' in plist(iphone / 'Info.plist').get('UIBackgroundModes', []), 'iPhone: background maintenance is not enabled'
 assert plist(iphone / 'Info.plist').get('BGTaskSchedulerPermittedIdentifiers') == ['app.whim.maintenance'], 'iPhone: maintenance identifier is not permitted'
+assert 'self-care' in plist(watch / 'Info.plist').get('WKBackgroundModes', []), 'Watch: extended runtime session mode is not enabled'
 watch_extension = watch / 'PlugIns/WhimComplication.appex'
 for bundle in [watch, watch_extension]:
     metadata_path = bundle / 'Metadata.appintents/extract.actionsdata'
