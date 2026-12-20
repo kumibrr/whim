@@ -1,5 +1,11 @@
 # @whim/app
 
+## 1.2.6
+
+### Patch Changes
+
+- 4be3573: Keep recordings running when you lower your wrist on Apple Watch.
+
 ## 1.2.5
 
 ### Patch Changes
