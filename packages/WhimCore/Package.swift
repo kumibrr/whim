@@ -16,6 +16,8 @@ let productionSources = [
     "Recording/ComplicationSnapshot.swift",
     "Recording/RecordingActivityAttributes.swift",
     "AppComposition/WhimRuntime.swift",
+    "Observability/GlitchTipConfiguration.swift",
+    "Observability/GlitchTipReporter.swift",
     "Recording/LiveActivityAdapter.swift",
     "Recording/CaptureEntryService.swift",
     "AppComposition/ActionableFailure.swift",
@@ -92,6 +94,7 @@ let unitTestSources = [
     "Recording/LiveActivityAdapter.test.swift",
     "Recording/RecordingActivityAttributes.test.swift",
     "AppComposition/ActionableFailure.test.swift",
+    "Observability/GlitchTipReporter.test.swift",
     "Recording/RecordingSignal.test.swift",
     "Recording/LiveWaveform.test.swift",
     "DeviceSync/ConnectivityMergeService.test.swift",
@@ -144,11 +147,17 @@ let package = Package(
     name: "WhimCore",
     platforms: [.iOS(.v18), .watchOS(.v11), .macOS(.v15)],
     products: [.library(name: "WhimCore", targets: ["WhimCore"])],
-    dependencies: [.package(url: "https://github.com/groue/GRDB.swift.git", from: "7.10.0")],
+    dependencies: [
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.10.0"),
+        .package(url: "https://github.com/getsentry/sentry-cocoa.git", from: "8.48.0"),
+    ],
     targets: [
         .target(
             name: "WhimCore",
-            dependencies: [.product(name: "GRDB", package: "GRDB.swift")],
+            dependencies: [
+                .product(name: "GRDB", package: "GRDB.swift"),
+                .product(name: "Sentry", package: "sentry-cocoa"),
+            ],
             path: "Sources/WhimCore",
             exclude: unitTestSources + integrationTestSources + fixtureResources + contractFixtureResources,
             sources: productionSources,

@@ -4,6 +4,7 @@ import { runCommand } from './prepare-release-version.mjs';
 import { verifyCloudRelease } from './prepare-cloud-release.mjs';
 import { cloudBenchmarkRole } from './benchmark-cloud.mjs';
 import { isDataOnlyCommit, shaPattern } from './benchmark-history.mjs';
+import { uploadGlitchTipSymbols } from './upload-glitchtip-symbols.mjs';
 
 export async function cloudPhase(phase, root = process.cwd(), { env = process.env, run = runCommand } = {}) {
   const execute = (exe, args) => run(exe, args, { cwd: root });
@@ -48,6 +49,7 @@ export async function cloudPhase(phase, root = process.cwd(), { env = process.en
     if (!env.CI_ARCHIVE_PATH) throw Error('Missing native Cloud archive path.');
     const app = join(env.CI_ARCHIVE_PATH, 'Products/Applications/whim.app');
     for (const gate of ['fixtures', 'privacy', 'metadata']) await execute('bash', [`scripts/check-release-${gate}.sh`, app]);
+    await uploadGlitchTipSymbols(env.CI_ARCHIVE_PATH, { env, run });
   }
 }
 

@@ -18,6 +18,7 @@ struct StopWhimRecordingIntent: AudioRecordingIntent {
         #endif
     }
     @MainActor func perform() async throws -> some IntentResult {
+        GlitchTipReporter.shared.configure()
         let client = try await runtime.service()
         _ = try await CaptureEntryService(client: client, source: captureSource).stop()
         return .result()
@@ -42,6 +43,7 @@ struct StopWhimRecordingActivityIntent: AudioRecordingIntent, LiveActivityIntent
     }
 
     @MainActor func perform() async throws -> some IntentResult {
+        GlitchTipReporter.shared.configure()
         guard let id = UUID(uuidString: sessionID) else { return .result() }
         let client = try await runtime.service()
         _ = try await client.stopRecording(sessionID: RecordingSessionID(rawValue: id))

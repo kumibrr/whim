@@ -15,6 +15,7 @@ final class WatchRecordRequest {
 
 @main
 struct WhimWatchApp: App {
+    init() { GlitchTipReporter.shared.configure() }
     @WKApplicationDelegateAdaptor(WhimWatchDelegate.self) private var delegate
     @State private var model: WatchModel?
     @State private var error: ActionableFailure?

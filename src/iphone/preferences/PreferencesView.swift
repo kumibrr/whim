@@ -37,6 +37,7 @@ struct PreferencesView: View {
     var model: IPhoneModel
     let settings: SettingsProjection
     @State private var confirm = false
+    @State private var crashReportingEnabled = GlitchTipReporter.shared.isEnabled()
     var body: some View {
         List {
             Section {
@@ -51,6 +52,18 @@ struct PreferencesView: View {
                 Section("Shortcuts") {
                     settingsLink(.quickCapture)
                 }
+            }
+            Section("Diagnostics") {
+                Toggle("Crash and error reporting", isOn: Binding(
+                    get: { crashReportingEnabled },
+                    set: { enabled in
+                        crashReportingEnabled = enabled
+                        GlitchTipReporter.shared.setEnabled(enabled)
+                    }
+                ))
+                .accessibilityIdentifier("diagnostics-crash-reporting-toggle")
+            } footer: {
+                Text("Sends crash reports and error diagnostics to help fix bugs. Never includes audio, Note titles, transcripts, or webhook credentials.")
             }
             Section {
                 Button("Reset Whim", systemImage: "arrow.counterclockwise", role: .destructive) { confirm = true }
@@ -70,6 +83,8 @@ struct PreferencesView: View {
         .toolbar(.visible, for: .navigationBar)
         .alert("Reset Whim on this iPhone?", isPresented: $confirm) {
             Button("Confirm reset", role: .destructive) {
+                GlitchTipReporter.shared.reset()
+                crashReportingEnabled = GlitchTipReporter.shared.isEnabled()
                 Task { await model.perform { try await model.client.reset() } }
             }
             Button("Cancel", role: .cancel) {}

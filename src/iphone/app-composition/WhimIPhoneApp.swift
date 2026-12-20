@@ -3,7 +3,10 @@ import WhimCore
 import WhimIPhone
 struct PendingIPhoneLink { let id = UUID(); let url: URL }
 @main struct WhimIPhoneApp: App {
-    init() { BGTaskSchedulerAdapter.register() }
+    init() {
+        GlitchTipReporter.shared.configure()
+        BGTaskSchedulerAdapter.register()
+    }
     @State private var model: IPhoneModel?
     @State private var failure: ActionableFailure?
     @State private var showsStorageInstructions = false
