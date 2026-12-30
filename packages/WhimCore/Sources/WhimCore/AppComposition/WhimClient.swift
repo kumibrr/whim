@@ -15,6 +15,8 @@ public protocol WhimClient: Sendable {
     func startRecording(source: CaptureSource) async throws -> RecordingProjection
     func activeRecording() async throws -> RecordingProjection?
     func stopRecording() async throws -> NoteProjection?
+    /// Returns when the last recording, including its end sound, no longer uses the audio session.
+    func waitUntilAudioSessionIsReleased() async
     func discardRecording() async throws
     func listNotes(filter: NoteFilter) async throws -> [NoteProjection]
     /// The newest local Notes in History order, up to the requested count.
@@ -48,6 +50,7 @@ public extension WhimClient {
         return Array(try await listNotes(filter: .all).prefix(limit))
     }
     func maintain() async throws {}
+    func waitUntilAudioSessionIsReleased() async {}
     func startup() async throws -> StartupProjection {
         let settings = try await settings()
         return try await StartupProjection(onboardingCompleted: settings.onboardingCompleted,
@@ -281,13 +284,20 @@ public struct PreferenceInput: Equatable, Sendable {
     public let transcriptionLocaleIdentifier: String?
     public let watchRecording: WatchRecordingPreferences
     public let watchRecordingRevision: UInt64
+    /// Play a short sound in connected headphones when an iPhone recording ends.
+    public let endSoundEnabled: Bool
+    /// Play a soft noise in connected headphones for as long as an iPhone recording runs.
+    public let recordingNoiseEnabled: Bool
     public init(retentionPolicy: RetentionPolicy, transcriptionEnabled: Bool,
                 transcriptionLocaleIdentifier: String?, watchRecording: WatchRecordingPreferences = .default,
-                watchRecordingRevision: UInt64 = 0) {
+                watchRecordingRevision: UInt64 = 0, endSoundEnabled: Bool = true,
+                recordingNoiseEnabled: Bool = false) {
         self.retentionPolicy = retentionPolicy; self.transcriptionEnabled = transcriptionEnabled
         self.transcriptionLocaleIdentifier = transcriptionLocaleIdentifier
         self.watchRecording = watchRecording
         self.watchRecordingRevision = watchRecordingRevision
+        self.endSoundEnabled = endSoundEnabled
+        self.recordingNoiseEnabled = recordingNoiseEnabled
     }
     public static let `default` = PreferenceInput(retentionPolicy: .thirtyDays,
         transcriptionEnabled: true, transcriptionLocaleIdentifier: nil)
@@ -295,13 +305,15 @@ public struct PreferenceInput: Equatable, Sendable {
     func replacingWatchRecording(_ value: WatchRecordingPreferences, revision: UInt64) -> Self {
         .init(retentionPolicy: retentionPolicy, transcriptionEnabled: transcriptionEnabled,
             transcriptionLocaleIdentifier: transcriptionLocaleIdentifier,
-            watchRecording: value, watchRecordingRevision: revision)
+            watchRecording: value, watchRecordingRevision: revision, endSoundEnabled: endSoundEnabled,
+            recordingNoiseEnabled: recordingNoiseEnabled)
     }
 }
 
 extension PreferenceInput: Codable {
     private enum CodingKeys: String, CodingKey {
         case retentionPolicy, transcriptionEnabled, transcriptionLocaleIdentifier, watchRecording, watchRecordingRevision
+        case endSoundEnabled, recordingNoiseEnabled
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -315,7 +327,9 @@ extension PreferenceInput: Codable {
             transcriptionLocaleIdentifier: try values.decodeIfPresent(String.self,
                 forKey: .transcriptionLocaleIdentifier),
             watchRecording: try values.decodeIfPresent(WatchRecordingPreferences.self, forKey: .watchRecording) ?? .default,
-            watchRecordingRevision: try values.decodeIfPresent(UInt64.self, forKey: .watchRecordingRevision) ?? 0)
+            watchRecordingRevision: try values.decodeIfPresent(UInt64.self, forKey: .watchRecordingRevision) ?? 0,
+            endSoundEnabled: try values.decodeIfPresent(Bool.self, forKey: .endSoundEnabled) ?? true,
+            recordingNoiseEnabled: try values.decodeIfPresent(Bool.self, forKey: .recordingNoiseEnabled) ?? false)
     }
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -324,6 +338,8 @@ extension PreferenceInput: Codable {
         try values.encode(transcriptionLocaleIdentifier, forKey: .transcriptionLocaleIdentifier)
         try values.encode(watchRecording, forKey: .watchRecording)
         try values.encode(watchRecordingRevision, forKey: .watchRecordingRevision)
+        try values.encode(endSoundEnabled, forKey: .endSoundEnabled)
+        try values.encode(recordingNoiseEnabled, forKey: .recordingNoiseEnabled)
     }
 }
 

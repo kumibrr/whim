@@ -22,12 +22,15 @@ public protocol AudioRecorderHardware: AnyObject, Sendable {
     func prepareToRecord() -> Bool
     func record() -> Bool
     func updateMeters()
+    /// Completes the file and reports `.finished`, but leaves the microphone running until `stop`.
+    func finish()
     func stop()
     func deleteRecording() -> Bool
 }
 
 public extension AudioRecorderHardware {
     var signal: RecordingSignal? { nil }
+    func finish() { stop() }
 }
 
 public typealias AudioRecorderHardwareFactory = @Sendable (URL) throws -> any AudioRecorderHardware
@@ -52,28 +55,42 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
     private let operationLock = NSLock()
     private let makeHardware: AudioRecorderHardwareFactory
     private let deactivateSessionOverride: (@Sendable () -> Void)?
+    private let endSound: (any EndSound)?
+    private let noise: RecordingNoise?
     private let eventStream: AsyncStream<RecordingEvent>
     private let continuation: AsyncStream<RecordingEvent>.Continuation
     private var hardware: (any AudioRecorderHardware)?
     private var generation: UUID?
     private var meterTask: Task<Void, Never>?
     private var maximumPeakPowerDBFS: Float = -160
+    private var failed = false // Under `lock`: capture broke and awaits discard().
+    private var closing: (any AudioRecorderHardware)? // Under `lock`: complete, but its microphone still runs.
+    private var release: UUID? // Under `lock`: the pending release of the audio session.
     private var notificationTokens: [NSObjectProtocol] = []
 
-    public override convenience init() {
+    public override convenience init() { self.init(endSound: nil) }
+
+    public convenience init(endSound: (any EndSound)?, noise: RecordingNoise? = nil) {
         #if os(iOS)
-        self.init(makeHardware: { PCMRecorderHardware(url: $0, input: SystemPCMInput()) })
+        self.init(makeHardware: { PCMRecorderHardware(url: $0, input: RestartingPCMInput(
+            // After a switch, iOS offers no usable input format until the session is active again.
+            beforeRestart: { try IPhoneAudioSessionAdapter(playsSound: Self.playsSound(endSound, noise)).activate() },
+            makeInput: { SystemPCMInput() }), onWrite: { noise?.wrote() }) }, endSound: endSound, noise: noise)
         #else
-        self.init(makeHardware: { try AVFoundationRecorderHardware(url: $0) })
+        self.init(makeHardware: { try AVFoundationRecorderHardware(url: $0) }, endSound: endSound, noise: noise)
         #endif
     }
 
     public init(
         makeHardware: @escaping AudioRecorderHardwareFactory,
-        deactivateSession: (@Sendable () -> Void)? = nil
+        deactivateSession: (@Sendable () -> Void)? = nil,
+        endSound: (any EndSound)? = nil,
+        noise: RecordingNoise? = nil
     ) {
         self.makeHardware = makeHardware
         self.deactivateSessionOverride = deactivateSession
+        self.endSound = endSound
+        self.noise = noise
         let pair = AsyncStream.makeStream(of: RecordingEvent.self)
         eventStream = pair.stream
         continuation = pair.continuation
@@ -91,10 +108,14 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
 
     public func start(at url: URL) async throws {
         try operationLock.withLock {
+            cancelRelease()
+            endSound?.prepare()
+            noise?.begin()
             #if os(watchOS)
             try WatchAudioSessionAdapter().activate()
             #elseif os(iOS)
-            try IPhoneAudioSessionAdapter().activate()
+            do { try IPhoneAudioSessionAdapter(playsSound: Self.playsSound(endSound, noise)).activate() }
+            catch { endSound?.stop(); noise?.stop(); throw error }
             #endif
 
             do {
@@ -110,13 +131,17 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
                     self.hardware = hardware
                     self.generation = generation
                     maximumPeakPowerDBFS = -160
+                    failed = false
                 }
                 guard hardware.prepareToRecord(), hardware.record() else {
                     clear(generation: generation)
                     throw AVAudioRecorderAdapterError.couldNotStart
                 }
                 beginMetering(generation: generation)
+                endSound?.load()
             } catch {
+                endSound?.stop()
+                noise?.stopAndWait()
                 deactivateAudioSession()
                 throw error
             }
@@ -134,12 +159,39 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
             }
             sampleMeters(generation: generation)
             cancelMetering(generation: generation)
-            hardware.stop()
+            noise?.stop()
+            end(hardware)
         }
     }
 
+    /// The end sound needs the microphone to keep running: in the background, iOS lets an app
+    /// continue its audio, but not reliably start again once it has gone quiet.
+    private func end(_ hardware: any AudioRecorderHardware) {
+        guard endSound?.isActive == true else { return hardware.stop() }
+        lock.withLock { closing = hardware }
+        hardware.finish()
+    }
+
+    private func closeMicrophone() {
+        lock.withLock { () -> (any AudioRecorderHardware)? in defer { closing = nil }; return closing }?.stop()
+    }
+
+    /// Under `operationLock`. The caller now owns the audio session.
+    private func cancelRelease() {
+        lock.withLock { release = nil }
+        endSound?.stop()
+        closeMicrophone()
+    }
+
+    private static func playsSound(_ endSound: (any EndSound)?, _ noise: RecordingNoise?) -> Bool {
+        endSound?.isActive == true || noise?.isActive == true
+    }
+
     public func discard() async {
+        // A capture that broke ends here too. Its speaker did not choose to stop, so they should hear it.
+        let broke = lock.withLock { defer { failed = false }; return failed }
         operationLock.withLock {
+            noise?.stop()
             let current = lock.withLock { () -> ((any AudioRecorderHardware)?, Task<Void, Never>?) in
                 let current = (hardware, meterTask)
                 hardware = nil
@@ -149,10 +201,15 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
                 return current
             }
             current.1?.cancel()
-            current.0?.stop()
+            if let hardware = current.0 { if broke { end(hardware) } else { hardware.stop() } }
             _ = current.0?.deleteRecording()
-            deactivateAudioSession()
+            if !broke {
+                cancelRelease()
+                noise?.stopAndWait()
+                deactivateAudioSession()
+            }
         }
+        if broke { releaseSessionAfterSound() }
     }
 
     private func handle(_ event: AudioRecorderHardwareEvent, generation: UUID) {
@@ -164,22 +221,31 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
                 meterTask = nil
                 self.hardware = nil
                 self.generation = nil
+                failed = !successfully
                 return terminal
             }
             guard let (meterTask, duration, peak) = terminal else { return }
             meterTask?.cancel()
-            deactivateAudioSessionIfIdle()
+            noise?.stop()
             if successfully {
+                releaseSessionAfterSound()
                 continuation.yield(.encoderCompleted(duration: duration, peakPowerDBFS: peak))
             } else {
+                // RecordingService discards this capture next, which releases the session.
                 continuation.yield(.failure)
             }
         case .interrupted:
             guard lock.withLock({ self.generation == generation }) else { return }
+            noise?.stop()
             continuation.yield(.interruption)
         case .failed:
-            let isCurrent = lock.withLock { self.generation == generation }
+            let isCurrent = lock.withLock { () -> Bool in
+                guard self.generation == generation else { return false }
+                failed = true
+                return true
+            }
             guard isCurrent else { return }
+            noise?.stop()
             cancelMetering(generation: generation)
             continuation.yield(.failure)
         }
@@ -242,6 +308,7 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
             object: nil, queue: nil) { [weak self] notification in
             guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+            self?.noise?.stop()
             self?.continuation.yield(.interruption)
         })
         notificationTokens.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
@@ -251,12 +318,54 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
         #endif
     }
 
+    /// Saving and delivery do not wait for the sound. A new capture cuts it short and keeps the session.
+    private func releaseSessionAfterSound() {
+        guard endSound != nil || noise != nil else { deactivateAudioSessionIfIdle(); return }
+        let id = UUID()
+        lock.withLock { release = id }
+        let hold = BackgroundHold(reason: "End sound")
+        Task.detached(priority: .userInitiated) { [self] in
+            let duration = operationLock.withLock { () -> TimeInterval? in
+                guard isPending(id) else { return nil }
+                noise?.stopAndWait()
+                if let duration = endSound?.begin(capturing: true) { return duration }
+                // Capture has no route to a headset, for example because it uses the iPhone's microphone.
+                closeMicrophone()
+                return endSound?.begin(capturing: false)
+            }
+            if let duration { try? await Task.sleep(for: .seconds(duration + 0.1)) }
+            releaseSession(id)
+            hold.release()
+        }
+    }
+
+    private func releaseSession(_ id: UUID) {
+        operationLock.withLock {
+            guard isPending(id) else { return }
+            endSound?.stop()
+            closeMicrophone()
+            deactivateAudioSession()
+            lock.withLock { release = nil }
+        }
+    }
+
+    private func isPending(_ id: UUID) -> Bool { lock.withLock { release == id } }
+
+    public func waitUntilSessionIsReleased() async {
+        guard let id = lock.withLock({ release }) else { return }
+        for _ in 0..<80 where isPending(id) { try? await Task.sleep(for: .milliseconds(25)) }
+        // The caller has to go on after two seconds at most, so a sound that takes longer is cut.
+        releaseSession(id)
+    }
+
+    private var isIdle: Bool { lock.withLock { hardware == nil } }
+
     private func deactivateAudioSessionIfIdle() {
         if Thread.isMainThread {
             Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 self.operationLock.withLock {
-                    guard self.lock.withLock({ self.hardware == nil }) else { return }
+                    guard self.isIdle else { return }
                     self.deactivateAudioSession()
                 }
             }

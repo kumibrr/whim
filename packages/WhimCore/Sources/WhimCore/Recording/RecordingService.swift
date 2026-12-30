@@ -187,6 +187,8 @@ public actor RecordingService {
         return try await beginFinalization(outcome: .completed)
     }
 
+    public func waitUntilSessionIsReleased() async { await recorder.waitUntilSessionIsReleased() }
+
     public func handleInterruption() async throws -> Note? {
         try await beginFinalization(outcome: .interrupted)
     }
@@ -321,6 +323,8 @@ public actor RecordingService {
         case .failure:
             guard captureExists else { return }
             failEncoderWaiter(with: .encoderFailed)
+            // Nobody is stopping this session, so end it here instead of leaving the recorder on screen.
+            if active != nil, finalizationTask == nil { Task { try? await self.handleInterruption() } }
         }
     }
 

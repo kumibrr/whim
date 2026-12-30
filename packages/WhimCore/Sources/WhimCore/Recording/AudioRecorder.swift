@@ -17,4 +17,10 @@ public protocol AudioRecorder: Sendable {
     func start(at url: URL) async throws
     func stop() async throws
     func discard() async
+    /// Returns when capture, including its end sound, no longer uses the audio session.
+    func waitUntilSessionIsReleased() async
+}
+
+public extension AudioRecorder {
+    func waitUntilSessionIsReleased() async {}
 }

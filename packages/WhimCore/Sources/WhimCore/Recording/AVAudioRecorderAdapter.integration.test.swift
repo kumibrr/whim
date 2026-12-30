@@ -50,6 +50,48 @@ final class AVAudioRecorderSessionIntegrationTests: XCTestCase {
         XCTAssertTrue(hardware.isRecording)
         await adapter.discard()
     }
+
+    // Break: Without the HFP option iOS hides Bluetooth microphones and records from the built-in one.
+    func testIPhoneCaptureAllowsBluetoothMicrophones() throws {
+        try IPhoneAudioSessionAdapter.configureSession(mixable: false)
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.category, .record)
+        XCTAssertTrue(session.categoryOptions.contains(.allowBluetoothHFP))
+    }
+
+    func testMixableIPhoneCaptureAllowsBluetoothMicrophones() throws {
+        try IPhoneAudioSessionAdapter.configureSession(mixable: true)
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.mixWithOthers, .allowBluetoothHFP]))
+    }
+
+    // Break: the noise has no output, or A2DP moves the microphone from the headset to the iPhone.
+    func testNoiseGivesCaptureAnOutputAndKeepsTheBluetoothMicrophone() async throws {
+        let session = AVAudioSession.sharedInstance()
+        for mixable in [false, true] {
+            try IPhoneAudioSessionAdapter.configureSession(mixable: mixable, playsSound: true)
+            XCTAssertEqual(session.category, .playAndRecord)
+            XCTAssertTrue(session.categoryOptions.contains(.allowBluetoothHFP))
+            XCTAssertFalse(session.categoryOptions.contains(.allowBluetoothA2DP))
+            XCTAssertEqual(session.categoryOptions.contains(.mixWithOthers), mixable)
+        }
+        for enabled in [true, false] {
+            let adapter = AVAudioRecorderAdapter(makeHardware: { _ in SessionTestRecorderHardware() },
+                noise: RecordingNoise(isEnabled: { enabled }))
+            try await adapter.start(at: URL(fileURLWithPath: "/tmp/noise-session.m4a"))
+            XCTAssertEqual(session.category, enabled ? .playAndRecord : .record)
+            await adapter.discard()
+        }
+        // The end sound starts while capture runs, so it needs the output from the start as well.
+        for enabled in [true, false] {
+            let adapter = AVAudioRecorderAdapter(makeHardware: { _ in SessionTestRecorderHardware() },
+                endSound: HeadsetEndSound(isEnabled: { enabled }), noise: RecordingNoise(isEnabled: { false }))
+            try await adapter.start(at: URL(fileURLWithPath: "/tmp/end-sound-session.m4a"))
+            XCTAssertEqual(session.category, enabled ? .playAndRecord : .record)
+            await adapter.discard()
+        }
+    }
     #endif
 
 }

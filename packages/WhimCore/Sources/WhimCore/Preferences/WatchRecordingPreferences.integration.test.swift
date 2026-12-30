@@ -17,6 +17,13 @@ final class WatchRecordingPreferencesIntegrationTests: XCTestCase {
         XCTAssertEqual(watch["silenceDurationSeconds"] as? Int, 10)
         XCTAssertEqual(encoded["watchRecordingRevision"] as? Int, 7)
         XCTAssertEqual(try reopened.load().retentionPolicy, .never)
+        XCTAssertTrue(try reopened.load().endSoundEnabled, "Preferences saved before the setting existed keep the sound on")
+        XCTAssertFalse(try reopened.load().recordingNoiseEnabled, "Nobody hears the noise without choosing it")
+        let choice = PreferenceInput(retentionPolicy: .never, transcriptionEnabled: false, transcriptionLocaleIdentifier: nil,
+            recordingNoiseEnabled: true).replacingWatchRecording(.default, revision: 8)
+        try reopened.save(choice)
+        XCTAssertEqual(try UserDefaultsPreferenceStore(suiteName: suite).load(), choice)
+        XCTAssertTrue(choice.recordingNoiseEnabled)
         reopened.reset()
         let reset = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(reopened.load())) as? [String: Any])
         XCTAssertEqual((reset["watchRecording"] as? [String: Any])?["silenceDurationSeconds"] as? Int, 3)
