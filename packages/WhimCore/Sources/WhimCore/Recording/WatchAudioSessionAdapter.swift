@@ -13,11 +13,7 @@ public struct WatchAudioSessionAdapter: Sendable {
     private let stopExtendedRuntime: @Sendable () -> Void
 
     public init() {
-        configure = {
-            #if os(watchOS)
-            try AVAudioSession.sharedInstance().setCategory(.record, mode: .default)
-            #endif
-        }
+        configure = Self.configureSession
         setActive = { active in
             #if os(watchOS)
             try AVAudioSession.sharedInstance().setActive(active,
@@ -46,6 +42,13 @@ public struct WatchAudioSessionAdapter: Sendable {
         self.setActive = setActive
         self.startExtendedRuntime = startExtendedRuntime
         self.stopExtendedRuntime = stopExtendedRuntime
+    }
+
+    /// watchOS offers Bluetooth microphones as inputs only when the session allows HFP devices.
+    static func configureSession() throws {
+        #if os(watchOS)
+        try AVAudioSession.sharedInstance().setCategory(.record, mode: .default, options: [.allowBluetoothHFP])
+        #endif
     }
 
     public func activate() throws {
