@@ -2,7 +2,7 @@ import XCTest
 import Observation
 import AVFoundation
 import GRDB
-import WhimCore
+@testable import WhimCore
 @testable import WhimWatch
 
 @MainActor
@@ -503,4 +503,14 @@ private actor SlowWatchPermissions: PermissionAdapter {
     func release() { released = true; continuation?.resume(); continuation = nil }
     func request(_ kind: PermissionKind) async throws -> PermissionStatus { .granted }
     func openSettings() {}
+}
+
+final class WatchAudioSessionIntegrationTests: XCTestCase {
+    // Break: Without the HFP option watchOS hides Bluetooth microphones and records from the built-in one.
+    func testWatchCaptureAllowsBluetoothMicrophones() throws {
+        try WatchAudioSessionAdapter.configureSession()
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.category, .record)
+        XCTAssertTrue(session.categoryOptions.contains(.allowBluetoothHFP))
+    }
 }
