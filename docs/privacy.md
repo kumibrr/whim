@@ -39,6 +39,10 @@ Public webhook destinations require HTTPS with normal certificate validation. Wh
 
 Your selected webhook may store audio, process it using other services, or create backups according to its operator's policies. Choose a destination you control or trust and review its data practices. The self-hosted reference receiver is operated by whoever installs it; it is not a Whim-operated service.
 
+## Sharing audio
+
+You can share a Note's audio file from its detail screen. Whim passes the file, named after the Note's title, to the app or person you choose in the system share sheet. It keeps a temporary copy on your iPhone for this and removes it the next time Whim starts or when you delete the Note. Changing or deleting the Note in Whim does not affect files you have already shared.
+
 ## Notifications
 
 If you allow notifications, Whim can notify you of delivery failures. A notification may contain a Note title and a short failure reason. You control notification permission and Lock Screen previews in system Settings. Recording state and controls may also appear in Live Activities and on your paired Watch.

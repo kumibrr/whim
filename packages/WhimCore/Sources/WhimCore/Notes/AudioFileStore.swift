@@ -33,10 +33,15 @@ public protocol AudioFileManaging: Sendable {
     func makeDeliveredProtectionStrict(noteID: NoteID) throws
     func delete(noteID: NoteID) throws
     func playablePartial(sessionID: RecordingSessionID) throws -> PartialAudio?
+    /// Copies a Note's audio under a readable name for sharing. The original is not touched.
+    func shareableCopy(noteID: NoteID, fileName: String) throws -> URL
+    func removeSharedCopies(before date: Date) throws
 }
 
 public extension AudioFileManaging {
     func claimOwnership(noteID: NoteID) throws -> AudioFileOwnership? { AudioFileOwnership() }
+    func shareableCopy(noteID: NoteID, fileName: String) throws -> URL { throw CocoaError(.featureUnsupported) }
+    func removeSharedCopies(before date: Date) throws {}
 }
 
 struct ReadableAudioVersion: Codable, Equatable, Sendable {
@@ -172,7 +177,28 @@ public struct AudioFileStore: AudioFileManaging {
     public func delete(noteID: NoteID) throws {
         let url = audioURL(for: noteID)
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        try? FileManager.default.removeItem(at: shared.appendingPathComponent(noteID.rawValue.uuidString))
         try durability.synchronizeDirectory(at: url.deletingLastPathComponent())
+    }
+
+    private var shared: URL { root.appendingPathComponent("Shared") }
+
+    public func shareableCopy(noteID: NoteID, fileName: String) throws -> URL {
+        // The share sheet does not say when it is done, so older copies go when the next one is made.
+        try? removeSharedCopies(before: Date(timeIntervalSinceNow: -3_600))
+        let directory = shared.appendingPathComponent(noteID.rawValue.uuidString).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let copy = directory.appendingPathComponent(fileName)
+        try FileManager.default.copyItem(at: audioURL(for: noteID), to: copy)
+        return copy
+    }
+
+    public func removeSharedCopies(before date: Date) throws {
+        guard FileManager.default.fileExists(atPath: shared.path) else { return }
+        for note in try FileManager.default.contentsOfDirectory(at: shared, includingPropertiesForKeys: [.contentModificationDateKey])
+        where try note.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast < date {
+            try FileManager.default.removeItem(at: note)
+        }
     }
 
     public func deleteTemporary(sessionID: RecordingSessionID) throws {

@@ -38,6 +38,40 @@ import WhimCore
         XCTAssertEqual(model.note?.hasLocalAudio, true)
     }
 
+    // Break: sharing sends other audio, reveals the internal file name, or changes the Note or its file.
+    func testSharedAudioIsANamedCopyOfTheOriginal() async throws {
+        let harness = try WhimFacadeHarness()
+        defer { harness.remove() }
+        let id = NoteID(), original = harness.files.audioURL(for: id)
+        try writeAudioFixture(to: original)
+        _ = try await harness.store.saveFinalized(FinalizedRecording(id: id, recordingSessionID: RecordingSessionID(),
+            title: "Crème/Brûlée", titleSource: .timestamp, createdAt: Date(), duration: 1, source: .iphone,
+            captureOutcome: .completed, requiresReview: false, audioURL: original))
+        let service = harness.makeService(permissions: GrantedPermissions())
+        let model = NoteDetailModel(client: service, noteID: id)
+        XCTAssertNil(model.sharedAudio, "Nothing to share before the Note is loaded")
+        await model.refresh()
+        let before = model.note, bytes = try Data(contentsOf: original)
+        let audio = try XCTUnwrap(model.sharedAudio)
+        let file = try await audio.file()
+        XCTAssertEqual(file.lastPathComponent, "Crème-Brûlée.m4a")
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(try Data(contentsOf: original), bytes)
+        await model.refresh()
+        XCTAssertEqual(model.note, before)
+
+        // A recent copy may still be in use, one from an earlier launch cannot be.
+        let second = try await audio.file()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        _ = try await harness.makeService(permissions: GrantedPermissions()).note(id: id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+        let last = try await audio.file()
+        await model.delete()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: last.path))
+        do { _ = try await audio.file(); XCTFail("The Note is gone") } catch {}
+    }
+
     func testOpeningNotePublishesDetailsBeforePlayerSnapshotFinishes() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }
@@ -222,6 +256,7 @@ import WhimCore
         try harness.files.delete(noteID: id)
         await model.refresh()
         XCTAssertEqual(model.note?.hasLocalAudio, false)
+        XCTAssertNil(model.sharedAudio, "There is nothing left to share")
         XCTAssertFalse(model.isPlaying)
     }
 

@@ -11,6 +11,11 @@ import WhimCore
     public private(set) var isPending = false
     public private(set) var error: IPhoneError?
     public private(set) var deleted = false
+    /// Nil while no playable audio is on this iPhone.
+    public var sharedAudio: SharedAudio? {
+        guard let note, note.hasLocalAudio else { return nil }
+        return SharedAudio(note: note, noteID: noteID, client: client)
+    }
     private let client: any WhimClient
     private let noteID: NoteID
     private let cachedWaveform: @MainActor () -> AudioWaveform?
