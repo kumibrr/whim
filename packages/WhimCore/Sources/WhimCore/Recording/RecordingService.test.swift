@@ -502,24 +502,50 @@ final class RecordingServiceTests: XCTestCase {
         XCTAssertEqual(error, .unreadable)
     }
 
-    // Break: threshold events warn repeatedly or allow capture past the five-minute limit.
-    func testWarningAt285AndAutomaticStopAt300OccurExactlyOnce() async throws {
+    // Break: threshold events warn repeatedly or allow capture past the limit.
+    func testIPhoneWarnsAt3585AndStopsAt3600ExactlyOnce() async throws {
+        try await assertLimit(source: .iphone, seconds: 3600)
+    }
+
+    func testWatchWarnsAt285AndStopsAt300ExactlyOnce() async throws {
+        try await assertLimit(source: .appleWatch, seconds: 300)
+    }
+
+    // Break: an iPhone recording ends after five minutes.
+    func testIPhoneKeepsRecordingPastFiveMinutes() async throws {
         let harness = RecordingHarness()
         let events = await harness.service.events()
         _ = try await harness.service.start(source: .iphone)
-        await harness.recorder.completeOnStop(duration: 300, peakPowerDBFS: -20)
+        for elapsed in [285.0, 300, 301, 1800] { await harness.recorder.emit(.elapsed(elapsed)) }
 
-        await harness.recorder.emit(.elapsed(284))
-        await harness.recorder.emit(.elapsed(285))
-        await harness.recorder.emit(.elapsed(286))
-        await harness.recorder.emit(.elapsed(300))
+        var iterator = events.makeAsyncIterator()
+        var received: [RecordingServiceEvent] = []
+        for _ in 0..<4 { if let event = await iterator.next() { received.append(event) } }
+
+        XCTAssertEqual(received, [.elapsed(285), .elapsed(300), .elapsed(301), .elapsed(1800)])
+        let stopCount = await harness.recorder.readStopCount()
+        let active = await harness.service.snapshot()
+        XCTAssertEqual(stopCount, 0)
+        XCTAssertNotNil(active)
+    }
+
+    private func assertLimit(source: CaptureSource, seconds: TimeInterval) async throws {
+        let harness = RecordingHarness()
+        let events = await harness.service.events()
+        _ = try await harness.service.start(source: source)
+        await harness.recorder.completeOnStop(duration: seconds, peakPowerDBFS: -20)
+
+        await harness.recorder.emit(.elapsed(seconds - 16))
+        await harness.recorder.emit(.elapsed(seconds - 15))
+        await harness.recorder.emit(.elapsed(seconds - 14))
+        await harness.recorder.emit(.elapsed(seconds))
 
         var iterator = events.makeAsyncIterator()
         var received: [RecordingServiceEvent] = []
         for _ in 0..<5 { if let event = await iterator.next() { received.append(event) } }
         await harness.recorder.waitUntilStopStarts()
         await harness.store.waitUntilNoteIsSaved()
-        await harness.recorder.emit(.elapsed(301))
+        await harness.recorder.emit(.elapsed(seconds + 1))
 
         let stopCount = await harness.recorder.readStopCount()
         let noteCount = await harness.store.noteCount

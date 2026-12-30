@@ -115,7 +115,7 @@ A capture-blocking condition discovered after recording starts stops the Recordi
 5. Webhook delivery begins without waiting for the title.
 6. The title updates locally when transcription finishes.
 
-Recordings use a speech-oriented bitrate. The maximum duration is five minutes and is defined in one internal configuration location so a future release can change it without rewriting recording behavior. Whim warns shortly before the limit and stops safely at the limit.
+Recordings use a speech-oriented bitrate. The maximum duration is 60 minutes on iPhone and five minutes on Apple Watch and is defined in one internal configuration location so a future release can change it without rewriting recording behavior. Whim warns shortly before the limit and stops safely at the limit.
 
 There is no pause action. Stop saves and sends; Discard immediately destroys the current Recording Session without confirmation. Its button is red with an enlarged tap target. On iOS 26 and watchOS 26 or later, its glass capsule morphs from the Record/Stop control; Reduce Motion disables the morph. Direct in-app Record and Watch entry points focus an existing local recorder. On iPhone, invoking the “Record a Whim” App Shortcut or Lock Screen control during capture instead stops, saves, and starts Delivery, as updated by the approved 2026-10-27 Action-button behavior.
 
@@ -452,7 +452,7 @@ A paired physical iPhone and Apple Watch must verify:
 - Capture from the app, iPhone Lock Screen recording control, complication, App Shortcut, Siri, and supported Action-button entry points
 - On a supported physical iPhone, configure the Lock Screen control and Action-button shortcut. Verify the control authenticates and opens Whim before capture, and verify the shortcut starts capture while locked. Repeat Record to stop and send exactly one Note, start a new session with the next invocation, and independently stop through the Live Activity.
 - Repeat both iPhone routes with the app not running, with microphone permission missing, and with Live Activities unavailable; verify permission guidance and that activity-start failure leaves no intent-owned capture running
-- Locked-iPhone, wrist-down Watch, and five-minute recording
+- Locked-iPhone and wrist-down Watch recording up to the maximum duration of each device
 - Live Activity, Dynamic Island, Smart Stack, and Stop intent
 - Offline capture and later delivery
 - Simultaneous iPhone and Watch recording

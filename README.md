@@ -28,7 +28,7 @@ You can record offline or skip webhook setup. Unsent Notes stay on your device. 
 
 When enabled and available, on-device speech recognition generates short titles. Whim does not store full transcripts or use a server to generate titles. Apple Watch records independently and transfers Notes to your paired iPhone.
 
-You choose how long to keep audio after successful delivery. The default is 30 days, and unsent Notes do not expire. Recordings can last up to five minutes.
+You choose how long to keep audio after successful delivery. The default is 30 days, and unsent Notes do not expire. Recordings can last up to 60 minutes on iPhone and five minutes on Apple Watch.
 
 ## Receive your audio
 

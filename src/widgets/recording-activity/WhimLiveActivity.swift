@@ -30,7 +30,7 @@ struct WhimLiveActivity: Widget {
                 timer(context.state.startedAt)
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.red)
-                    .frame(width: 48)
+                    .frame(width: 56)
             } compactTrailing: {
                 waveform(context.state).frame(width: 32, height: 24)
             } minimal: {
@@ -108,11 +108,14 @@ struct RecordingActivityView: View {
         .buttonStyle(.plain)
         .foregroundStyle(.white)
         .accessibilityLabel("Stop Whim Recording")
-        .accessibilityValue(Text(timerInterval: state.startedAt...state.startedAt.addingTimeInterval(300), countsDown: false))
+        .accessibilityValue(Text(timerInterval: timerRange(state.startedAt), countsDown: false))
         .accessibilityHint("Stops recording and saves the Note")
     }
 }
+private func timerRange(_ startedAt: Date) -> ClosedRange<Date> {
+    startedAt...startedAt.addingTimeInterval(Double(RecordingLimits.maximumDuration(for: .iphone).components.seconds))
+}
 private func timer(_ startedAt: Date) -> some View {
-    Text(timerInterval: startedAt...startedAt.addingTimeInterval(300), countsDown: false)
+    Text(timerInterval: timerRange(startedAt), countsDown: false)
         .monospacedDigit().accessibilityLabel("Recording elapsed time")
 }

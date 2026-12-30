@@ -78,7 +78,7 @@ heights keep their neutral shape until a tone measurement is available.
 Only Stop and Discard are available. Hide settings and the history hint,
 disable the history gesture, and close any presentation that would expose
 other actions if recording starts from an external entry point. Show elapsed
-time, five-minute progress, and the existing approaching-limit warning without
+time, progress towards the maximum duration, and the existing approaching-limit warning without
 competing visually with the waveform. Keep start/stop feedback.
 
 Stop saves and starts the existing workflow. After successful finalization,

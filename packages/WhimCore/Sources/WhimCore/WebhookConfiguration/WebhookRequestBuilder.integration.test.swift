@@ -158,14 +158,14 @@ final class WebhookIntegrationTests: XCTestCase {
     func testSeparateServiceDefersActiveAttemptAfterOutcomeWriteFailure() async throws {
         for statusCode in [204, 400] {
             let observed = try await runOutcomeWriteFailureIsolation(statusCode: statusCode)
-            XCTAssertEqual(observed.secondResult, .scheduled(Date(timeIntervalSince1970: 1_135)),
+            XCTAssertEqual(observed.secondResult, .scheduled(Date(timeIntervalSince1970: 1_615)),
                 "HTTP \(statusCode)")
             XCTAssertEqual(observed.transportCount, 1, "HTTP \(statusCode)")
             XCTAssertEqual(observed.note.delivery.activeAttempts.count, 1, "HTTP \(statusCode)")
             XCTAssertTrue(observed.note.delivery.failedAttempts.isEmpty, "HTTP \(statusCode)")
             XCTAssertNil(observed.note.delivery.receipt, "HTTP \(statusCode)")
             XCTAssertFalse(observed.note.delivery.hasExecutionLease, "HTTP \(statusCode)")
-            XCTAssertEqual(observed.scheduled, [Date(timeIntervalSince1970: 1_135)], "HTTP \(statusCode)")
+            XCTAssertEqual(observed.scheduled, [Date(timeIntervalSince1970: 1_615)], "HTTP \(statusCode)")
         }
     }
 

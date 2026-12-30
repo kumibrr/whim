@@ -884,11 +884,12 @@ public actor WhimService: WhimClient {
               handledFinalizations.insert(note.id).inserted else { return }
         publish(.recordingStopped, note: .init(note: note))
         publish(.noteChanged, note: .init(note: note))
-        startWorkflow(note)
+        startWorkflow(note, hold: BackgroundHold(reason: "Send Note"))
     }
 
-    private func startWorkflow(_ note: Note) {
-        guard note.audioSynchronization == nil else { return }
+    /// Only a new recording passes a hold. Each hold blocks a thread, so a backlog of unsent Notes must not take one each.
+    private func startWorkflow(_ note: Note, hold: BackgroundHold? = nil) {
+        guard note.audioSynchronization == nil else { hold?.release(); return }
         let token = UUID()
         let title = title
         let delivery = delivery
@@ -901,6 +902,7 @@ public actor WhimService: WhimClient {
                 await self?.workerUpdated(noteID: note.id, token: token)
             }
             let deliveryStep = Task { [weak self] in
+                defer { hold?.release() }
                 do { _ = try await delivery.deliver(noteID: note.id) }
                 catch is CancellationError { return }
                 catch {
