@@ -111,11 +111,14 @@ public actor WhimService: WhimClient {
         complicationObservation = ComplicationPublisher(client: self, store: store, reload: reload).observe()
     }
 
+    private func removeSharedCopies() { try? files.removeSharedCopies(before: .distantFuture) }
+
     /// Only event wiring and a pending destructive reset precede capture.
     private func prepareCapture() async throws {
         if maintenancePaused { await beginCommand(); endCommand() }
         if let preparationTask { return try await preparationTask.value }
         let task = Task {
+            await self.removeSharedCopies()
             await self.beginRecordingEventsIfNeeded()
             await self.beginDeliveryEventsIfNeeded()
             if try await self.peer?.recoverReset() == true {
@@ -702,6 +705,14 @@ public actor WhimService: WhimClient {
               let cached = try? JSONDecoder().decode(StoredAudioWaveform.self, from: data),
               cached.algorithm == algorithm, cached.audioVersion == version, cached.isValid else { return nil }
         return cached
+    }
+
+    public func shareableAudio(noteID: NoteID, fileName: String) async throws -> URL {
+        try await prepareCapture()
+        guard let note = try await store.note(id: noteID), await hasPlayableAudio(note) else {
+            throw WhimServiceError.audioUnavailable
+        }
+        return try files.shareableCopy(noteID: noteID, fileName: fileName)
     }
 
     public func playNote(_ id: NoteID) async throws -> PlaybackProjection {

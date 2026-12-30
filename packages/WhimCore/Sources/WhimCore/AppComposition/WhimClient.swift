@@ -32,6 +32,8 @@ public protocol WhimClient: Sendable {
     func requestPermission(_ kind: PermissionKind) async throws -> PermissionStatus
     func openSystemSettings() async throws
     func waveform(noteID: NoteID) async throws -> AudioWaveform
+    /// A temporary copy of a Note's audio under a readable name. The original stays where it is.
+    func shareableAudio(noteID: NoteID, fileName: String) async throws -> URL
     func playNote(_ id: NoteID) async throws -> PlaybackProjection
     func stopPlayback() async
     func playbackSnapshot() async -> PlaybackProjection?
@@ -54,6 +56,7 @@ public extension WhimClient {
             microphone: settings.permissions.microphone, recording: activeRecording())
     }
     func waveform(noteID: NoteID) async throws -> AudioWaveform { .unavailable }
+    func shareableAudio(noteID: NoteID, fileName: String) async throws -> URL { throw WhimServiceError.audioUnavailable }
     func playNote(_ id: NoteID) async throws -> PlaybackProjection { throw WhimServiceError.audioUnavailable }
     func stopPlayback() async {}
     func playbackSnapshot() async -> PlaybackProjection? { nil }

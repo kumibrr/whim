@@ -95,6 +95,16 @@ struct NoteDetailView: View {
                 }
             }
             .toolbar {
+                if let audio = model.sharedAudio {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ShareLink(item: audio, preview: SharePreview(audio.title)) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("Share audio")
+                        .accessibilityIdentifier("note-share-audio")
+                        .disabled(model.isPending)
+                    }
+                }
                 if let note = model.note {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
