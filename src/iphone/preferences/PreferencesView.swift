@@ -10,7 +10,7 @@ enum SettingsSection: String, CaseIterable, Hashable {
         case .quickCapture: "Configure action button"
         case .webhook: "Webhook"
         case .webhookErrors: "Webhook errors"
-        case .endSound: "End sound"
+        case .endSound: "Headphone sounds"
         case .audio: "Audio retention"
         case .titles: "On-device titles"
         case .permissions: "Permissions"
@@ -98,7 +98,7 @@ struct PreferencesView: View {
     private func summary(_ section: SettingsSection) -> String {
         switch section {
         case .webhook: settings.webhook.map { destinationLabel($0.destination) } ?? "Not configured"
-        case .endSound: settings.preferences.endSoundEnabled ? "On" : "Off"
+        case .endSound: settings.preferences.endSoundEnabled || settings.preferences.recordingNoiseEnabled ? "On" : "Off"
         case .audio: retentionChoices.first { $0.0 == settings.preferences.retentionPolicy }?.1 ?? ""
         case .titles: settings.preferences.transcriptionEnabled ? "On" : "Off"
         case .webhookErrors, .permissions, .quickCapture: ""
@@ -164,6 +164,10 @@ struct SettingsSectionView: View {
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("end-sound-enabled")
             footnote("Plays in connected headphones only, also when a recording ends by itself. Applies to iPhone recordings.")
+            Toggle("Soft noise while recording", isOn: $editor.recordingNoiseEnabled)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("recording-noise-enabled")
+            footnote("Plays in connected headphones only. When it goes silent, nothing is being recorded. A change applies from the next recording.")
         case .audio:
             AudioRetentionControl(editor: editor)
             footnote("Unsent and recovered Notes are always kept until you delete them. Timeline metadata remains after audio expires.")

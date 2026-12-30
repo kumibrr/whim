@@ -1089,8 +1089,10 @@ public enum WhimProductionComposition {
         let preferences = try UserDefaultsPreferenceStore(suiteName: suiteName)
         #if os(iOS)
         let endSound: (any EndSound)? = HeadsetEndSound(isEnabled: { ((try? preferences.load()) ?? .default).endSoundEnabled })
+        let noise: RecordingNoise? = RecordingNoise(isEnabled: { ((try? preferences.load()) ?? .default).recordingNoiseEnabled })
         #else
         let endSound: (any EndSound)? = nil
+        let noise: RecordingNoise? = nil
         #endif
         let recorder: any AudioRecorder
         #if DEBUG && os(watchOS)
@@ -1098,13 +1100,13 @@ public enum WhimProductionComposition {
             recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments)
                 ?? DebugFixtureRecorder(fixture: configurationTestFixtureURL(bundle: bundle))
         } else {
-            recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter(endSound: endSound)
+            recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter(endSound: endSound, noise: noise)
         }
         #elseif DEBUG
         if benchmark != nil { recorder = DebugFixtureRecorder(fixture: try configurationTestFixtureURL(bundle: bundle)) }
-        else { recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter(endSound: endSound) }
+        else { recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter(endSound: endSound, noise: noise) }
         #else
-        recorder = AVAudioRecorderAdapter(endSound: endSound)
+        recorder = AVAudioRecorderAdapter(endSound: endSound, noise: noise)
         #endif
         let files = try AudioFileStore(root: root.appendingPathComponent("Audio"), closeWriter: { _ in })
         #if DEBUG

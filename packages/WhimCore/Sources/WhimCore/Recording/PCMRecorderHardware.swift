@@ -143,6 +143,7 @@ final class RestartingPCMInput: PCMInput, @unchecked Sendable {
 final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
     private let input: any PCMInput
     private let url: URL
+    private let onWrite: @Sendable () -> Void
     private let lock = NSLock()
     private var file: AVAudioFile?
     private var converter: AVAudioConverter?
@@ -153,7 +154,10 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
     private var capturedPeak: Float = -160
     private var duration: TimeInterval = 0
     private var handler: (@Sendable (AudioRecorderHardwareEvent) -> Void)?
-    init(url: URL, input: any PCMInput) { self.url = url; self.input = input }
+    /// `onWrite` runs on the capture thread each time captured audio has reached the file.
+    init(url: URL, input: any PCMInput, onWrite: @escaping @Sendable () -> Void = {}) {
+        self.url = url; self.input = input; self.onWrite = onWrite
+    }
     var isRecording: Bool { lock.withLock { active } }
     var elapsedTime: TimeInterval { lock.withLock { duration } }
     var peakPowerDBFS: Float { lock.withLock { capturedPeak } }
@@ -231,6 +235,7 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
             if status == .error { throw AVAudioRecorderAdapterError.couldNotStart }
             if output.frameLength > 0 {
                 try file.write(from: output)
+                if input != nil { onWrite() }
                 #if DEBUG
                 CaptureLatencyProbe.shared.mark(.firstEncodedBuffer)
                 #endif

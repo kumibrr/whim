@@ -69,6 +69,22 @@ final class PCMRecorderHardwareIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(RecordingSignal.measure(samples, sampleRate: 16000).peakPowerDBFS, -10)
     }
 
+    // Break: the noise in the headset claims a recording although nothing reaches the file.
+    func testOnlyAudioInTheFileCountsAsWritten() throws {
+        let input = FixturePCMInput(), written = WriteCounter()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hardware = PCMRecorderHardware(url: url, input: input, onWrite: { written.add() })
+        XCTAssertTrue(hardware.prepareToRecord())
+        XCTAssertTrue(hardware.record())
+        XCTAssertEqual(written.count, 0)
+        input.send(try buffer(frequency: 440))
+        XCTAssertEqual(written.count, 1)
+        hardware.stop()
+        input.send(try buffer(frequency: 440))
+        XCTAssertEqual(written.count, 1)
+    }
+
     func testFailedInputStartReleasesInputAndClosesTheWriter() throws {
         let input = FixturePCMInput()
         input.failStart = true
@@ -296,6 +312,13 @@ final class PCMRecorderHardwareIntegrationTests: XCTestCase {
         for i in 0..<Int(buffer.frameLength) { samples[i] = Float(0.5 * sin(2 * .pi * frequency * Double(i) / sampleRate)) }
         return buffer
     }
+}
+
+private final class WriteCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.withLock { value } }
+    func add() { lock.withLock { value += 1 } }
 }
 
 private final class InputSequence: @unchecked Sendable {

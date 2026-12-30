@@ -65,6 +65,25 @@ final class AVAudioRecorderSessionIntegrationTests: XCTestCase {
         XCTAssertEqual(session.category, .playAndRecord)
         XCTAssertTrue(session.categoryOptions.isSuperset(of: [.mixWithOthers, .allowBluetoothHFP]))
     }
+
+    // Break: the noise has no output, or A2DP moves the microphone from the headset to the iPhone.
+    func testNoiseGivesCaptureAnOutputAndKeepsTheBluetoothMicrophone() async throws {
+        let session = AVAudioSession.sharedInstance()
+        for mixable in [false, true] {
+            try IPhoneAudioSessionAdapter.configureSession(mixable: mixable, playsNoise: true)
+            XCTAssertEqual(session.category, .playAndRecord)
+            XCTAssertTrue(session.categoryOptions.contains(.allowBluetoothHFP))
+            XCTAssertFalse(session.categoryOptions.contains(.allowBluetoothA2DP))
+            XCTAssertEqual(session.categoryOptions.contains(.mixWithOthers), mixable)
+        }
+        for enabled in [true, false] {
+            let adapter = AVAudioRecorderAdapter(makeHardware: { _ in SessionTestRecorderHardware() },
+                noise: RecordingNoise(isEnabled: { enabled }))
+            try await adapter.start(at: URL(fileURLWithPath: "/tmp/noise-session.m4a"))
+            XCTAssertEqual(session.category, enabled ? .playAndRecord : .record)
+            await adapter.discard()
+        }
+    }
     #endif
 
 }

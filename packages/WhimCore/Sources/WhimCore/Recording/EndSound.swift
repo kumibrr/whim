@@ -25,6 +25,13 @@ enum EndSoundTone {
                 samples[first + index] = Int16(sin(2 * .pi * frequency * time) * fade * 0.4 * Double(Int16.max))
             }
         }
+        return WaveFile.data(samples, sampleRate: sampleRate)
+    }
+}
+
+/// Mono 16-bit audio as a WAVE file, which AVAudioPlayer reads from memory.
+enum WaveFile {
+    static func data(_ samples: [Int16], sampleRate: Int) -> Data {
         var data = Data()
         func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
         let bytes = UInt32(samples.count * 2)

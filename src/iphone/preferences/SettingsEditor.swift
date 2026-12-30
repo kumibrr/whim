@@ -8,6 +8,7 @@ import WhimCore
     public var retentionPolicy: RetentionPolicy
     public var transcriptionEnabled: Bool
     public var endSoundEnabled: Bool
+    public var recordingNoiseEnabled: Bool
     public var watchAutoStopEnabled: Bool
     public var watchSilenceDurationSeconds: Int
     /// Shows the device language when no override is saved.
@@ -26,6 +27,7 @@ import WhimCore
         retentionPolicy = preferences.retentionPolicy
         transcriptionEnabled = preferences.transcriptionEnabled
         endSoundEnabled = preferences.endSoundEnabled
+        recordingNoiseEnabled = preferences.recordingNoiseEnabled
         watchAutoStopEnabled = preferences.watchRecording.autoStopEnabled
         watchSilenceDurationSeconds = preferences.watchRecording.silenceDurationSeconds
         language = preferences.transcriptionLocaleIdentifier ?? deviceLanguage
@@ -54,6 +56,7 @@ import WhimCore
         return PreferenceInput(retentionPolicy: retentionPolicy, transcriptionEnabled: transcriptionEnabled,
             transcriptionLocaleIdentifier: locale.isEmpty || locale == deviceLanguage ? nil : locale,
             watchRecording: .init(autoStopEnabled: watchAutoStopEnabled, silenceDurationSeconds: watchSilenceDurationSeconds),
-            watchRecordingRevision: saved.watchRecordingRevision, endSoundEnabled: endSoundEnabled)
+            watchRecordingRevision: saved.watchRecordingRevision, endSoundEnabled: endSoundEnabled,
+            recordingNoiseEnabled: recordingNoiseEnabled)
     }
 }
