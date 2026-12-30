@@ -347,11 +347,11 @@ final class WhimServiceIntegrationTests: XCTestCase {
         _ = try? await task.value
         let owner = UUID()
         let acquired = try await harness.store.acquireLease(.delivery, noteID: note.id, owner: owner,
-            until: harness.clock.now.addingTimeInterval(135))
+            until: harness.clock.now.addingTimeInterval(615))
         XCTAssertTrue(acquired, "Expiration must join delivery and release its lease")
         if acquired { try await harness.store.releaseLease(.delivery, noteID: note.id, owner: owner) }
         let pending = await background.request
-        XCTAssertEqual(pending, BackgroundWork(earliest: harness.clock.now.addingTimeInterval(135), requiresNetwork: true))
+        XCTAssertEqual(pending, BackgroundWork(earliest: harness.clock.now.addingTimeInterval(615), requiresNetwork: true))
         await harness.transport.resumeResponses()
         try await client.reset()
     }

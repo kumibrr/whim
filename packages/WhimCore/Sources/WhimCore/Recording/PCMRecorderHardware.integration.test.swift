@@ -69,6 +69,25 @@ final class PCMRecorderHardwareIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(RecordingSignal.measure(samples, sampleRate: 16000).peakPowerDBFS, -10)
     }
 
+    // Break: an hour of capture drifts, stops being written, or outgrows what receivers accept.
+    func testAnHourOfCaptureIsOneCompletePlayableFile() throws {
+        let input = FixturePCMInput()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hardware = PCMRecorderHardware(url: url, input: input)
+        XCTAssertTrue(hardware.prepareToRecord())
+        XCTAssertTrue(hardware.record())
+        let chunk = try buffer(frequency: 440)
+        for _ in 0..<36_000 { input.send(chunk) }
+        hardware.stop()
+        XCTAssertEqual(hardware.elapsedTime, 3600, accuracy: 0.1)
+        let audio = try AVAudioFile(forReading: url)
+        XCTAssertEqual(Double(audio.length) / audio.processingFormat.sampleRate, 3600, accuracy: 0.5)
+        let bytes = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int)
+        XCTAssertLessThan(bytes, 16 * 1024 * 1024)
+        print("An hour of audio: \(bytes) bytes")
+    }
+
     func testFailedInputStartReleasesInputAndClosesTheWriter() throws {
         let input = FixturePCMInput()
         input.failStart = true

@@ -40,7 +40,8 @@ public struct ActivityKitRecordingSystem: RecordingActivitySystem {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { throw RecordingActivityError.unavailable }
         _ = try Activity<RecordingActivityAttributes>.request(
             attributes: RecordingActivityAttributes(sessionID: recording.sessionID),
-            content: ActivityContent(state: .init(startedAt: recording.createdAt), staleDate: recording.createdAt.addingTimeInterval(300)),
+            content: ActivityContent(state: .init(startedAt: recording.createdAt), staleDate: recording.createdAt.addingTimeInterval(
+                    Double(RecordingLimits.maximumDuration(for: recording.source).components.seconds))),
             pushType: nil)
     }
     public func update(sessionID: RecordingSessionID, signal: RecordingSignal) async {

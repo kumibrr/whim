@@ -12,7 +12,7 @@ Webhook credentials, including bearer tokens, signing secrets, and custom-header
 
 ## Microphone and speech recognition
 
-Whim requests microphone permission to capture audio when you start a Recording Session. Recording ends when you choose Stop or Discard, when an audio interruption ends it, or when it reaches the five-minute limit. You can revoke microphone permission in system Settings.
+Whim requests microphone permission to capture audio when you start a Recording Session. Recording ends when you choose Stop or Discard, when an audio interruption ends it, or when it reaches the limit of 60 minutes on iPhone or five minutes on Apple Watch. You can revoke microphone permission in system Settings.
 
 If you enable transcription and grant speech-recognition permission, Whim uses Apple's on-device speech recognition to generate a short Note title. It never falls back to server-based speech recognition and does not store the full transcript. If on-device recognition is unavailable or denied, Whim uses a timestamp title. Apple Watch Notes can receive an on-device title after reaching your iPhone. You can disable transcription in Whim's Settings or revoke speech-recognition permission in system Settings.
 

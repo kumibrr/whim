@@ -67,7 +67,7 @@ public extension WhimClient {
 
 public struct RecordingProjection: Codable, Equatable, Sendable {
     public let schemaVersion = WhimCoreVersion.schema
-    public let maximumDurationSeconds = Double(RecordingLimits.maximumDuration.components.seconds)
+    public let maximumDurationSeconds: Double
     public let warningLeadSeconds = Double(RecordingLimits.warningLeadTime.components.seconds)
     public let sessionID: String
     public let noteID: String
@@ -79,11 +79,25 @@ public struct RecordingProjection: Codable, Equatable, Sendable {
         noteID = snapshot.noteID.rawValue.uuidString.lowercased()
         source = snapshot.source
         createdAt = snapshot.createdAt
+        maximumDurationSeconds = Self.maximumDuration(for: snapshot.source)
     }
 
     public init(schemaVersion: Int = WhimCoreVersion.schema, sessionID: String, noteID: String,
                 source: CaptureSource, createdAt: Date) {
         self.sessionID = sessionID; self.noteID = noteID; self.source = source; self.createdAt = createdAt
+        maximumDurationSeconds = Self.maximumDuration(for: source)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(sessionID: try values.decode(String.self, forKey: .sessionID),
+            noteID: try values.decode(String.self, forKey: .noteID),
+            source: try values.decode(CaptureSource.self, forKey: .source),
+            createdAt: try values.decode(Date.self, forKey: .createdAt))
+    }
+
+    private static func maximumDuration(for source: CaptureSource) -> Double {
+        Double(RecordingLimits.maximumDuration(for: source).components.seconds)
     }
 
     private enum CodingKeys: String, CodingKey { case schemaVersion, sessionID, noteID, source, createdAt, maximumDurationSeconds, warningLeadSeconds }

@@ -272,19 +272,17 @@ public actor RecordingService {
             silencePolicy = nil
             Task { try? await self.stop(sessionID: session.sessionID) }
         case .elapsed(let elapsed):
-            guard captureExists, elapsed.isFinite, elapsed >= 0 else { return }
+            guard let session = active ?? activating, elapsed.isFinite, elapsed >= 0 else { return }
             serviceEventContinuation.yield(.elapsed(elapsed))
-            let warningTime = RecordingLimits.maximumDuration.timeInterval
-                - RecordingLimits.warningLeadTime.timeInterval
+            let maximum = RecordingLimits.maximumDuration(for: session.source).timeInterval
+            let warningTime = maximum - RecordingLimits.warningLeadTime.timeInterval
             if elapsed >= warningTime, !warningEmitted {
                 warningEmitted = true
                 serviceEventContinuation.yield(.maximumDurationWarning)
             }
-            if elapsed >= RecordingLimits.maximumDuration.timeInterval, !maximumStopRequested {
+            if elapsed >= maximum, !maximumStopRequested {
                 maximumStopRequested = true
-                if let session = active ?? activating {
-                    Task { try? await self.stop(sessionID: session.sessionID) }
-                }
+                Task { try? await self.stop(sessionID: session.sessionID) }
             }
         case .signal(let signal):
             guard captureExists else { return }

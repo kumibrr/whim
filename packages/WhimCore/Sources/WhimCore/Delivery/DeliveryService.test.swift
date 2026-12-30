@@ -426,7 +426,7 @@ final class DeliveryServiceTests: XCTestCase {
     func testStaleAttemptBecomesBoundedFailureBeforeFreshWork() async throws {
         let h = try DeliveryHarness(responses: [.success(.init(statusCode: 204))])
         let stale = Attempt(noteID: h.note.id, configurationRevisionID: h.revision.id, device: .iphone,
-            endpoint: h.revision.endpoint, startedAt: Date(timeIntervalSince1970: 800))
+            endpoint: h.revision.endpoint, startedAt: Date(timeIntervalSince1970: 300))
         await h.store.seed(.attemptStarted(stale))
         let reconciliation = try await h.service.deliver(noteID: h.note.id)
         h.clock.set(Date(timeIntervalSince1970: 1_060))
@@ -442,7 +442,7 @@ final class DeliveryServiceTests: XCTestCase {
     func testOfflineLaunchReconcilesStaleAttemptWithoutStartingAnother() async throws {
         let h = try DeliveryHarness(connected: false)
         let stale = Attempt(noteID: h.note.id, configurationRevisionID: h.revision.id, device: .iphone,
-            endpoint: h.revision.endpoint, startedAt: Date(timeIntervalSince1970: 800))
+            endpoint: h.revision.endpoint, startedAt: Date(timeIntervalSince1970: 300))
         await h.store.seed(.attemptStarted(stale))
 
         let result = try await h.service.deliver(noteID: h.note.id)
