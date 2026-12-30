@@ -50,6 +50,21 @@ final class AVAudioRecorderSessionIntegrationTests: XCTestCase {
         XCTAssertTrue(hardware.isRecording)
         await adapter.discard()
     }
+
+    // Break: Without the HFP option iOS hides Bluetooth microphones and records from the built-in one.
+    func testIPhoneCaptureAllowsBluetoothMicrophones() throws {
+        try IPhoneAudioSessionAdapter.configureSession(mixable: false)
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.category, .record)
+        XCTAssertTrue(session.categoryOptions.contains(.allowBluetoothHFP))
+    }
+
+    func testMixableIPhoneCaptureAllowsBluetoothMicrophones() throws {
+        try IPhoneAudioSessionAdapter.configureSession(mixable: true)
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.mixWithOthers, .allowBluetoothHFP]))
+    }
     #endif
 
 }
