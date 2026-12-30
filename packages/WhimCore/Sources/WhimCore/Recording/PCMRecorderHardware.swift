@@ -13,6 +13,7 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
     private let url: URL
     private let lock = NSLock()
     private var file: AVAudioFile?
+    private var safetyCopy: RecordingSafetyCopy?
     private var converter: AVAudioConverter?
     private let outputFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
     private var failed = false
@@ -31,8 +32,10 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
     }
     func prepareToRecord() -> Bool {
         lock.withLock {
-            do { file = try AVAudioFile(forWriting: url, settings: RecordingEncoding.settings); return true }
+            do { file = try AVAudioFile(forWriting: url, settings: RecordingEncoding.settings) }
             catch { return false }
+            safetyCopy = RecordingSafetyCopy(of: url)
+            return true
         }
     }
     func record() -> Bool {
@@ -44,7 +47,7 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
             #endif
             return true
         } catch {
-            lock.withLock { active = false; file = nil; converter = nil }
+            lock.withLock { active = false; file = nil; safetyCopy = nil; converter = nil }
             input.stop()
             return false
         }
@@ -94,6 +97,8 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
             if let error { throw error }
             if status == .error { throw AVAudioRecorderAdapterError.couldNotStart }
             if output.frameLength > 0 {
+                // First, so that the copy also has the audio that a failing recording could not take.
+                if safetyCopy?.write(output) == false { safetyCopy = nil }
                 try file.write(from: output)
                 #if DEBUG
                 CaptureLatencyProbe.shared.mark(.firstEncodedBuffer)
@@ -126,12 +131,13 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
         let wasActive = lock.withLock { let value = active; active = false; return value }
         input.stop()
         let success = lock.withLock { () -> Bool in
-            defer { file = nil; converter = nil }
+            defer { file = nil; safetyCopy = nil; converter = nil }
             do { try convert(nil); return !failed }
             catch { return false }
         }
         if wasActive { lock.withLock { handler }?(.finished(successfully: success)) }
     }
+    /// Leaves the safety copy to RecordingService, which still needs it when capture broke.
     func deleteRecording() -> Bool { (try? FileManager.default.removeItem(at: url)) != nil }
 }
 

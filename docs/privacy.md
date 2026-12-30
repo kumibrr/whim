@@ -8,6 +8,8 @@ Whim records voice Notes, stores them on your devices, and delivers them to a we
 
 Whim stores audio recordings, Note titles, capture dates and durations, the source device kind, and delivery history locally. It also stores your preferences and webhook configuration. Delivery history includes identifiers for Notes and delivery Attempts, their status, and a destination with URL query values removed. Failed Attempts may retain a sanitized excerpt of the webhook's response to help you diagnose delivery problems.
 
+On iPhone, Whim keeps a second copy of the audio on the device while it records, so that a crash or an empty battery does not lose the recording. The copy is removed when the recording is saved or discarded.
+
 Webhook credentials, including bearer tokens, signing secrets, and custom-header values marked secret, are stored in the platform Keychain. Configuration and credentials are used to authenticate delivery to your selected destination.
 
 ## Microphone and speech recognition

@@ -69,6 +69,38 @@ final class PCMRecorderHardwareIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(RecordingSignal.measure(samples, sampleRate: 16000).peakPowerDBFS, -10)
     }
 
+    // Break: a kill during capture leaves a safety copy that cannot be read, or that misses audio.
+    func testSafetyCopyIsReadableWhileRecording() throws {
+        let input = FixturePCMInput()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        let copy = url.deletingPathExtension().appendingPathExtension("aac")
+        defer { for file in [url, copy] { try? FileManager.default.removeItem(at: file) } }
+        let hardware = PCMRecorderHardware(url: url, input: input)
+        XCTAssertTrue(hardware.prepareToRecord())
+        XCTAssertTrue(hardware.record())
+        let chunk = try buffer(frequency: 440)
+        for _ in 0..<600 { input.send(chunk) }
+        let survivor = try AVAudioFile(forReading: copy)
+        XCTAssertEqual(Double(survivor.length) / survivor.processingFormat.sampleRate, 60, accuracy: 1)
+        hardware.stop()
+    }
+
+    // Break: a safety copy that cannot be written stops or damages the recording.
+    func testRecordingWorksWithoutASafetyCopy() throws {
+        let input = FixturePCMInput()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        let copy = url.deletingPathExtension().appendingPathExtension("aac")
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: false)
+        defer { for file in [url, copy] { try? FileManager.default.removeItem(at: file) } }
+        let hardware = PCMRecorderHardware(url: url, input: input)
+        XCTAssertTrue(hardware.prepareToRecord())
+        XCTAssertTrue(hardware.record())
+        for _ in 0..<20 { input.send(try buffer(frequency: 440)) }
+        hardware.stop()
+        let audio = try AVAudioFile(forReading: url)
+        XCTAssertEqual(Double(audio.length) / audio.processingFormat.sampleRate, 2, accuracy: 0.05)
+    }
+
     func testFailedInputStartReleasesInputAndClosesTheWriter() throws {
         let input = FixturePCMInput()
         input.failStart = true

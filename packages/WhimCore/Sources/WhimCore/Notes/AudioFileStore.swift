@@ -32,11 +32,16 @@ public protocol AudioFileManaging: Sendable {
     func finalize(sessionID: RecordingSessionID, noteID: NoteID) throws -> FinalizedAudio
     func makeDeliveredProtectionStrict(noteID: NoteID) throws
     func delete(noteID: NoteID) throws
+    /// Rebuilds an unfinished recording from its safety copy if it has one.
+    /// Throws `RecordingSafetyCopyError` or `POSIXError` if that may succeed later.
     func playablePartial(sessionID: RecordingSessionID) throws -> PartialAudio?
+    /// Sessions that left a safety copy.
+    func safetyCopySessionIDs() throws -> [RecordingSessionID]
 }
 
 public extension AudioFileManaging {
     func claimOwnership(noteID: NoteID) throws -> AudioFileOwnership? { AudioFileOwnership() }
+    func safetyCopySessionIDs() throws -> [RecordingSessionID] { [] }
 }
 
 struct ReadableAudioVersion: Codable, Equatable, Sendable {
@@ -177,11 +182,20 @@ public struct AudioFileStore: AudioFileManaging {
 
     public func deleteTemporary(sessionID: RecordingSessionID) throws {
         let url = try temporaryURL(for: sessionID)
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        for file in [url, RecordingSafetyCopy.rebuildURL(for: url), RecordingSafetyCopy.url(for: url)]
+        where FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
         try durability.synchronizeDirectory(at: url.deletingLastPathComponent())
+    }
+    public func safetyCopySessionIDs() throws -> [RecordingSessionID] {
+        try FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("RecordingSessions"), includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "aac" }
+            .compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent).map { RecordingSessionID(rawValue: $0) } }
     }
     public func playablePartial(sessionID: RecordingSessionID) throws -> PartialAudio? {
         let url = try temporaryURL(for: sessionID)
+        if ((try? AVAudioFile(forReading: url))?.length ?? 0) == 0 {
+            _ = try RecordingSafetyCopy.rebuild(url, durability: durability)
+        }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let file = try AVAudioFile(forReading: url)
         guard file.length > 0 else { return nil }

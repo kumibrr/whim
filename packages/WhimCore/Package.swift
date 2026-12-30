@@ -20,6 +20,7 @@ let productionSources = [
     "Recording/CaptureEntryService.swift",
     "AppComposition/ActionableFailure.swift",
     "Recording/PCMRecorderHardware.swift",
+    "Recording/RecordingSafetyCopy.swift",
     "Recording/RecordingSignal.swift",
     "Recording/LiveWaveform.swift",
     "Recording/LiveWaveformView.swift",

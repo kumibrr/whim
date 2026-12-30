@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import GRDB
 import Synchronization
@@ -196,6 +197,107 @@ final class RecoveryTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy(\.requiresReview))
         XCTAssertEqual(preserved?.createdAt, Date(timeIntervalSince1970: 100))
         XCTAssertEqual(preserved?.source, .appleWatch)
+    }
+
+    // Break: iOS closes the app during capture and the unfinished .m4a takes the whole recording with it.
+    func testRecordingCutOffByAKillIsRecoveredFromItsSafetyCopy() async throws {
+        for truncatedBytes in [0, 100] {
+            let h = try PersistenceHarness()
+            defer { h.remove() }
+            let files = try AudioFileStore(root: h.root, closeWriter: { _ in })
+            let session = try await cutOffSession(h, files, truncatedBytes: truncatedBytes)
+            let scanner = RecoveryScanner(store: h.store, files: files)
+            try await scanner.scan()
+            try await scanner.scan()
+            try await assertRecoveredOnce(session, h, files)
+        }
+    }
+
+    // Break: a kill during recovery loses the recording, duplicates it, or leaves its copy behind.
+    func testRecoveryCanBeCutOffAtAnyStep() async throws {
+        for step in ["rebuilding", "rebuilt", "moved", "saved"] {
+            let h = try PersistenceHarness()
+            defer { h.remove() }
+            let files = try AudioFileStore(root: h.root, closeWriter: { _ in })
+            let session = try await cutOffSession(h, files)
+            let recording = try files.temporaryURL(for: session.id)
+            let copy = recording.deletingPathExtension().appendingPathExtension("aac"), copied = try Data(contentsOf: copy)
+            if step == "rebuilding" {
+                try Data("half".utf8).write(to: recording.deletingPathExtension().appendingPathExtension("recovering"))
+            } else {
+                _ = try files.playablePartial(sessionID: session.id)
+                if step == "moved" { _ = try files.finalize(sessionID: session.id, noteID: session.noteID) }
+                if step == "saved" {
+                    try await RecoveryScanner(store: h.store, files: files).scan()
+                    try copied.write(to: copy)
+                }
+            }
+            try await RecoveryScanner(store: h.store, files: files).scan()
+            try await assertRecoveredOnce(session, h, files, step)
+        }
+    }
+
+    // Break: a full disk during recovery turns a recoverable recording into a permanent error.
+    func testRecoveryThatCannotWriteIsTriedAgain() async throws {
+        let h = try PersistenceHarness()
+        defer { h.remove() }
+        let files = try AudioFileStore(root: h.root, closeWriter: { _ in })
+        let session = try await cutOffSession(h, files)
+        let obstacle = try files.temporaryURL(for: session.id).deletingPathExtension().appendingPathExtension("recovering")
+        try FileManager.default.createDirectory(at: obstacle, withIntermediateDirectories: false)
+        let scanner = RecoveryScanner(store: h.store, files: files)
+        try await scanner.scan()
+        let early = try await h.store.note(id: session.noteID)
+        XCTAssertNil(early)
+        try FileManager.default.removeItem(at: obstacle)
+        try await scanner.scan()
+        try await assertRecoveredOnce(session, h, files)
+    }
+
+    private func cutOffSession(_ h: PersistenceHarness, _ files: AudioFileStore,
+                               truncatedBytes: Int = 0) async throws -> RecordingSession {
+        let session = RecordingSession(id: RecordingSessionID(), noteID: NoteID(), createdAt: Date(), source: .iphone)
+        try await h.store.saveRecordingSession(session)
+        let recording = try files.temporaryURL(for: session.id)
+        try Data("an .m4a without its closing step".utf8).write(to: recording)
+        let copy = recording.deletingPathExtension().appendingPathExtension("aac")
+        try writeTone(seconds: 5, toADTS: copy)
+        let data = try Data(contentsOf: copy)
+        try data.dropLast(truncatedBytes).write(to: copy)
+        return session
+    }
+
+    private func writeTone(seconds: Int, toADTS url: URL) throws {
+        var settings = RecordingEncoding.settings
+        settings[AVAudioFileTypeKey] = kAudioFileAAC_ADTSType
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_000))
+        buffer.frameLength = 16_000
+        for index in 0..<16_000 { buffer.floatChannelData![0][index] = Float(0.5 * sin(2 * .pi * 440 * Double(index) / 16_000)) }
+        for _ in 0..<seconds { try file.write(from: buffer) }
+    }
+
+    private func assertRecoveredOnce(_ session: RecordingSession, _ h: PersistenceHarness, _ files: AudioFileStore,
+                                     _ message: String = "", line: UInt = #line) async throws {
+        let rows = try await h.store.listNotes(filter: .all)
+        let saved = try await h.store.note(id: session.noteID)
+        let sessions = try await h.store.recordingSessions()
+        XCTAssertEqual(rows.map(\.id), [session.noteID], message, line: line)
+        let note = try XCTUnwrap(saved, message, line: line)
+        XCTAssertNil(note.localError, message, line: line)
+        XCTAssertEqual(note.captureOutcome, .recovered, message, line: line)
+        XCTAssertTrue(note.requiresReview, message, line: line)
+        XCTAssertEqual(note.duration, 5, accuracy: 0.3, message, line: line)
+        XCTAssertNil(files.audioError(at: files.audioURL(for: note.id)), message, line: line)
+        let audio = try AVAudioFile(forReading: files.audioURL(for: note.id))
+        XCTAssertEqual(audio.fileFormat.streamDescription.pointee.mFormatID, kAudioFormatMPEG4AAC, message, line: line)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 64_000))
+        try audio.read(into: buffer)
+        let samples = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+        XCTAssertGreaterThan(samples.map(abs).max() ?? 0, 0.3, message, line: line)
+        XCTAssertTrue(sessions.isEmpty, message, line: line)
+        let left = try FileManager.default.contentsOfDirectory(atPath: files.temporaryURL(for: session.id).deletingLastPathComponent().path)
+        XCTAssertEqual(left, [], message, line: line)
     }
 
     // Break: an unreadable temporary file aborts startup or disappears without a visible error.

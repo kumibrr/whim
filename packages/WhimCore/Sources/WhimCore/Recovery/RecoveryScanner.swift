@@ -17,16 +17,19 @@ public struct RecoveryScanner: Sendable {
         let notes: [NoteID]
         let durable: [NoteID]
         let sessions: [RecordingSession]
+        let safetyCopies: [RecordingSessionID]
     }
 
     /// Metadata only. Capture may proceed while this candidate set is collected.
     /// Scanning claims ownership and rechecks persisted state before recovering each candidate.
     public func inventory() async throws -> Inventory {
+        // A session is stored before its files exist, so listing the files first never misses a new session.
+        let safetyCopies = try files.safetyCopySessionIDs()
         let deletions = try await store.deletions()
         let sessions = try await store.recordingSessions()
         let notes = try await store.audioRecoveryNoteIDs()
         return try Inventory(deletions: deletions, notes: notes,
-            durable: files.durableNoteIDs(), sessions: sessions)
+            durable: files.durableNoteIDs(), sessions: sessions, safetyCopies: safetyCopies)
     }
 
     public func scan() async throws { try await scan(inventory()) }
@@ -90,6 +93,12 @@ public struct RecoveryScanner: Sendable {
             _ = try await store.saveFinalized(FinalizedRecording(id: noteID, recordingSessionID: session.id,
                 title: "Recovered recording", titleSource: .recovered, createdAt: session.createdAt,
                 duration: audio.duration, source: session.source, captureOutcome: .recovered, requiresReview: true, audioURL: audio.url))
+            // The Note is safe now. A copy that survives this is removed by the next scan.
+            try? files.deleteTemporary(sessionID: session.id)
+        }
+        let knownSessions = Set(inventory.sessions.map(\.id))
+        for sessionID in inventory.safetyCopies where !knownSessions.contains(sessionID) {
+            try? files.deleteTemporary(sessionID: sessionID)
         }
         for session in inventory.sessions where !deleted.contains(session.noteID) {
             try Task.checkCancellation()
@@ -104,6 +113,9 @@ public struct RecoveryScanner: Sendable {
                     try await saveRecoveryError(session: session, url: url, error: files.audioError(at: url) ?? .unreadable)
                     continue
                 }
+            } catch where error is RecordingSafetyCopyError || error is POSIXError {
+                // The audio may still be there, for example when the disk is full. Try again at the next launch.
+                continue
             } catch {
                 try await saveRecoveryError(session: session, url: files.temporaryURL(for: session.id), error: .unreadable)
                 continue
@@ -112,6 +124,8 @@ public struct RecoveryScanner: Sendable {
             _ = try await store.saveFinalized(FinalizedRecording(id: session.noteID, recordingSessionID: session.id,
                 title: "Recovered recording", titleSource: .recovered, createdAt: session.createdAt,
                 duration: audio.duration, source: session.source, captureOutcome: .recovered, requiresReview: true, audioURL: audio.url))
+            // The Note is safe now. A copy that survives this is removed by the next scan.
+            try? files.deleteTemporary(sessionID: session.id)
         }
     }
 

@@ -43,6 +43,41 @@ final class RecordingServiceIntegrationTests: XCTestCase {
         XCTAssertEqual(saved?.captureOutcome, .completed)
     }
 
+    // Break: safety copies pile up, or recovery takes the copy of a running recording.
+    func testSafetyCopyExistsOnlyDuringCapture() async throws {
+        for ending in ["stop", "discard"] {
+            let h = try SafetyCopyHarness()
+            defer { h.remove() }
+            _ = try await h.service.start(source: .iphone)
+            try h.hardware.speak(seconds: 2)
+            try await RecoveryScanner(store: h.store, files: h.files).scan()
+            XCTAssertEqual(try h.temporaryFiles().map { ($0 as NSString).pathExtension }.sorted(), ["aac", "m4a"], ending)
+            if ending == "stop" {
+                let note = try await h.service.stop()
+                XCTAssertEqual(try XCTUnwrap(note).duration, 2, accuracy: 0.1)
+            } else {
+                try await h.service.discard()
+            }
+            XCTAssertEqual(try h.temporaryFiles(), [], ending)
+        }
+    }
+
+    // Break: a capture that breaks, for example because the disk is full, deletes everything recorded so far.
+    func testBrokenCaptureKeepsWhatWasRecorded() async throws {
+        let h = try SafetyCopyHarness()
+        defer { h.remove() }
+        let snapshot = try await h.service.start(source: .iphone)
+        try h.hardware.speak(seconds: 3)
+        h.hardware.breakDown()
+        _ = try? await h.service.stop()
+        let saved = try await h.store.note(id: snapshot.noteID)
+        let note = try XCTUnwrap(saved)
+        XCTAssertEqual(note.duration, 3, accuracy: 0.3)
+        XCTAssertEqual(note.captureOutcome, .interrupted)
+        XCTAssertNil(h.files.audioError(at: h.files.audioURL(for: note.id)))
+        XCTAssertEqual(try h.temporaryFiles(), [])
+    }
+
     // Break: the Island remains static because microphone measurements never reach its activity.
     func testMicrophoneSignalReachesTheActiveLiveActivity() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -365,4 +400,63 @@ private actor SignalActivitySystem: RecordingActivitySystem {
         staleEndWaiter?.resume()
         staleEndWaiter = nil
     }
+}
+
+/// The real recorder and files with a synthetic microphone.
+private struct SafetyCopyHarness {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store: SQLiteWhimStore
+    let files: AudioFileStore
+    let hardware = BreakableHardware()
+    let service: RecordingService
+
+    init() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        store = try SQLiteWhimStore.open(at: root.appendingPathComponent("whim.sqlite"))
+        files = try AudioFileStore(root: root.appendingPathComponent("Audio"), closeWriter: { _ in })
+        let hardware = hardware
+        service = RecordingService(recorder: AVAudioRecorderAdapter(makeHardware: { hardware.open($0); return hardware }),
+            store: store, files: files)
+    }
+
+    func temporaryFiles() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Audio/RecordingSessions").path)
+    }
+    func remove() { try? FileManager.default.removeItem(at: root) }
+}
+
+private final class BreakableHardware: AudioRecorderHardware, PCMInput, @unchecked Sendable {
+    private var recorder: PCMRecorderHardware!
+    private var handler: (@Sendable (AudioRecorderHardwareEvent) -> Void)?
+    private var receive: (@Sendable (AVAudioPCMBuffer) -> Void)?
+
+    func open(_ url: URL) { recorder = PCMRecorderHardware(url: url, input: self) }
+    func start(receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+               interruption: @escaping @Sendable () -> Void) throws { self.receive = receive }
+    func speak(seconds: Int) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        buffer.frameLength = 4_800
+        for index in 0..<4_800 { buffer.floatChannelData![0][index] = Float(0.5 * sin(2 * .pi * 440 * Double(index) / 48_000)) }
+        for _ in 0..<seconds * 10 { receive?(buffer) }
+    }
+    func breakDown() { handler?(.failed) }
+
+    var isRecording: Bool { recorder.isRecording }
+    var elapsedTime: TimeInterval { recorder.elapsedTime }
+    var peakPowerDBFS: Float { recorder.peakPowerDBFS }
+    func setEventHandler(_ handler: @escaping @Sendable (AudioRecorderHardwareEvent) -> Void) {
+        self.handler = handler
+        recorder.setEventHandler(handler)
+    }
+    func prepareToRecord() -> Bool { recorder.prepareToRecord() }
+    func record() -> Bool { recorder.record() }
+    func updateMeters() {}
+    /// The input's stop, called by the recorder, must not call the recorder again.
+    func stop() {
+        guard receive != nil else { return }
+        receive = nil
+        recorder.stop()
+    }
+    func deleteRecording() -> Bool { recorder.deleteRecording() }
 }

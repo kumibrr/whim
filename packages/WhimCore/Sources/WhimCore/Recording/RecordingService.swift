@@ -342,6 +342,17 @@ public actor RecordingService {
         return try await withCheckedThrowingContinuation { encoderWaiter = $0 }
     }
 
+    private func save(_ snapshot: RecordingSnapshot, outcome: CaptureOutcome) async throws -> Note {
+        let audio = try files.finalize(sessionID: snapshot.sessionID, noteID: snapshot.noteID)
+        let note = try await store.saveFinalized(FinalizedRecording(id: snapshot.noteID, recordingSessionID: snapshot.sessionID,
+            title: timestampTitle(snapshot.createdAt), titleSource: .timestamp, createdAt: snapshot.createdAt,
+            duration: audio.duration, source: snapshot.source, captureOutcome: outcome, requiresReview: false,
+            audioURL: audio.url))
+        // The Note is safe now, so its safety copy can go. Recovery removes one that survives this.
+        try? files.deleteTemporary(sessionID: snapshot.sessionID)
+        return note
+    }
+
     private func finalize(_ snapshot: RecordingSnapshot, outcome: CaptureOutcome) async throws -> Note? {
         defer { ownership = nil }
         if recorderStreamEnded { encoderFailure = .eventStreamEnded }
@@ -359,19 +370,15 @@ public actor RecordingService {
                 serviceEventContinuation.yield(.finalized(nil))
                 return nil
             }
-            let audio = try files.finalize(sessionID: snapshot.sessionID, noteID: snapshot.noteID)
-            let finalized = FinalizedRecording(id: snapshot.noteID, recordingSessionID: snapshot.sessionID,
-                title: timestampTitle(snapshot.createdAt), titleSource: .timestamp, createdAt: snapshot.createdAt,
-                duration: audio.duration, source: snapshot.source, captureOutcome: outcome, requiresReview: false,
-                audioURL: audio.url)
-            let note = try await store.saveFinalized(finalized)
+            let note = try await save(snapshot, outcome: outcome)
             await activity?.scheduleEnd(sessionID: snapshot.sessionID)
             active = nil
             serviceEventContinuation.yield(.finalized(note))
             return note
         } catch {
             await activity?.end(sessionID: snapshot.sessionID)
-            active = nil
+            // Until this returns, a new recording must not start: discard() below would end it.
+            defer { active = nil }
             let localError: LocalAudioError
             if let posix = error as? POSIXError, posix.code == .ENOSPC {
                 localError = .storageFull
@@ -380,7 +387,16 @@ public actor RecordingService {
             } else {
                 localError = .durabilityFailure
             }
-            if error is RecordingServiceError { await recorder.discard() }
+            if error is RecordingServiceError {
+                await recorder.discard()
+                // Capture broke, but its safety copy may hold what was recorded until then.
+                if (try? files.safetyCopySessionIDs().contains(snapshot.sessionID)) == true,
+                   (try? files.playablePartial(sessionID: snapshot.sessionID)) != nil,
+                   let note = try? await save(snapshot, outcome: .interrupted) {
+                    serviceEventContinuation.yield(.finalized(note))
+                    return note
+                }
+            }
             try? await store.recordSessionError(localError, sessionID: snapshot.sessionID)
             serviceEventContinuation.yield(.finalizationFailed)
             throw error
