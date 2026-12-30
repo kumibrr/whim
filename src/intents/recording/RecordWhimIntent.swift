@@ -90,7 +90,8 @@ struct OpenIPhoneRecorderIntent: OpenIntent {
 
     #if !WHIM_WIDGET_EXTENSION
     private let record: RecordWhimIntent
-    init() { record = RecordWhimIntent() }
+    // iOS sets dependencies only for the intent it performs itself, not for one inside it.
+    init() { self.init(runtime: .shared) }
     init(runtime: WhimRuntime) { record = RecordWhimIntent(runtime: runtime) }
 
     func perform() async throws -> some IntentResult {

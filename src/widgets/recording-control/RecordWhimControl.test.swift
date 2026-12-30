@@ -58,11 +58,42 @@ import WhimCore
         XCTAssertEqual(notes.first?.status, .setupRequired)
     }
 
+    // Break: the control ends the app, because its intent uses a dependency that iOS never set.
+    // iOS creates the intent without arguments, so this uses the app's own services. Without
+    // microphone access the intent asks to continue in the app. With it, it records and stops.
+    func testControlWorksTheWayTheSystemCreatesIt() async throws {
+        // An unset dependency falls back to the last one set in this process, which would hide the break.
+        let leftover = LeftoverRuntime()
+        let earlier = RecordWhimIntent(runtime: WhimRuntime(make: { try await leftover.use() }))
+        defer { withExtendedLifetime(earlier) {} }
+        let client = try await WhimRuntime.shared.service()
+        let known = Set(try await client.listNotes(filter: .all).map(\.id))
+        let mayRecord = try await client.settings().permissions.microphone == .granted
+        do {
+            _ = try await RecordWhimControl().action.perform()
+            let started = try await client.activeRecording()
+            XCTAssertNotNil(started)
+            _ = try await RecordWhimControl().action.perform()
+            let stopped = try await client.activeRecording()
+            XCTAssertNil(stopped)
+        } catch { XCTAssertFalse(mayRecord, "\(error)") }
+        let usedLeftover = await leftover.used
+        XCTAssertFalse(usedLeftover, "The control must use the app's own services")
+        for note in try await client.listNotes(filter: .all) where !known.contains(note.id) {
+            try await client.delete(noteID: note.id)
+        }
+    }
+
     // Break: the control shows a glyph other than the compact Whim mark, or one Control Center cannot render.
     func testControlShowsTheCompactWhimMarkSymbol() throws {
         XCTAssertEqual(RecordWhimControlLabel.symbolName, "whim.small.symbol")
         let image = try XCTUnwrap(UIImage(named: RecordWhimControlLabel.symbolName, in: Bundle(for: Self.self), with: nil))
         XCTAssertTrue(image.isSymbolImage, "Controls only render symbols, so the compact mark must ship as a custom symbol")
     }
+}
+
+private actor LeftoverRuntime {
+    private(set) var used = false
+    func use() throws -> WhimService { used = true; throw CancellationError() }
 }
 #endif
