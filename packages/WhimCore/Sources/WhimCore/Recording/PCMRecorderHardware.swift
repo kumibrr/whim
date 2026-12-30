@@ -264,8 +264,13 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
     }
     func updateMeters() {}
     func stop() {
+        complete { input.stop() }
+    }
+    func finish() { complete {} }
+    /// Nothing captured from here on can reach the file, even if the input stays open.
+    private func complete(closeInput: () -> Void) {
         let wasActive = lock.withLock { let value = active; active = false; return value }
-        input.stop()
+        closeInput()
         let success = lock.withLock { () -> Bool in
             defer { file = nil; converter = nil }
             do { try convert(nil); return !failed }

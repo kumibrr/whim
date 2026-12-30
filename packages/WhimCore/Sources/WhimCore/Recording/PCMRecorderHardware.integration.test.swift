@@ -69,6 +69,27 @@ final class PCMRecorderHardwareIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(RecordingSignal.measure(samples, sampleRate: 16000).peakPowerDBFS, -10)
     }
 
+    // Break: the end sound, which plays while the microphone still runs, gets into the recording.
+    func testNothingReachesTheFileAfterItIsComplete() throws {
+        let input = FixturePCMInput(), completions = Counter()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let hardware = PCMRecorderHardware(url: url, input: input)
+        hardware.setEventHandler { if case .finished(true) = $0 { completions.add() } }
+        XCTAssertTrue(hardware.prepareToRecord())
+        XCTAssertTrue(hardware.record())
+        for _ in 0..<10 { input.send(try buffer(frequency: 800)) }
+        hardware.finish()
+        let complete = try Data(contentsOf: url)
+        XCTAssertFalse(input.stopped, "The microphone must keep the app's audio running")
+        for _ in 0..<10 { input.send(try buffer(frequency: 800)) }
+        hardware.stop()
+        XCTAssertTrue(input.stopped)
+        XCTAssertEqual(try Data(contentsOf: url), complete)
+        XCTAssertEqual(hardware.elapsedTime, 1, accuracy: 0.02)
+        XCTAssertEqual(completions.value, 1)
+    }
+
     // Break: the noise in the headset claims a recording although nothing reaches the file.
     func testOnlyAudioInTheFileCountsAsWritten() throws {
         let input = FixturePCMInput(), written = WriteCounter()
@@ -327,6 +348,13 @@ private final class InputSequence: @unchecked Sendable {
     init(_ inputs: [FixturePCMInput]) { self.inputs = inputs }
     var remaining: Int { lock.withLock { inputs.count } }
     func next() -> any PCMInput { lock.withLock { inputs.isEmpty ? FixturePCMInput() : inputs.removeFirst() } }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func add() { lock.withLock { count += 1 } }
 }
 
 private final class FixturePCMInput: PCMInput, @unchecked Sendable {

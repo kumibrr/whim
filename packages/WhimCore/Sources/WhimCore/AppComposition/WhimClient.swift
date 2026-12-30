@@ -15,6 +15,8 @@ public protocol WhimClient: Sendable {
     func startRecording(source: CaptureSource) async throws -> RecordingProjection
     func activeRecording() async throws -> RecordingProjection?
     func stopRecording() async throws -> NoteProjection?
+    /// Returns when the last recording, including its end sound, no longer uses the audio session.
+    func waitUntilAudioSessionIsReleased() async
     func discardRecording() async throws
     func listNotes(filter: NoteFilter) async throws -> [NoteProjection]
     /// The newest local Notes in History order, up to the requested count.
@@ -48,6 +50,7 @@ public extension WhimClient {
         return Array(try await listNotes(filter: .all).prefix(limit))
     }
     func maintain() async throws {}
+    func waitUntilAudioSessionIsReleased() async {}
     func startup() async throws -> StartupProjection {
         let settings = try await settings()
         return try await StartupProjection(onboardingCompleted: settings.onboardingCompleted,

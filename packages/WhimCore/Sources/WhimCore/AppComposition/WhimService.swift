@@ -426,6 +426,8 @@ public actor WhimService: WhimClient {
         return NoteProjection(note: finalized)
     }
 
+    public func waitUntilAudioSessionIsReleased() async { await recording.waitUntilSessionIsReleased() }
+
     public func discardRecording() async throws {
         try await prepareCapture(); await beginCommand(); defer { endCommand() }
         try await recording.discard(); publish(.recordingDiscarded)

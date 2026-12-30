@@ -211,8 +211,22 @@ actor FacadeRecorder: AudioRecorder {
         if let preparedAudio { try FileManager.default.copyItem(at: preparedAudio, to: url) }
         else { try writeAudioFixture(to: url) }
     }
-    func stop() { pair.continuation.yield(.encoderCompleted(duration: 1, peakPowerDBFS: -10)) }
+    private(set) var usesSession = false
+    private var playsEndSound = false
+    private var stopFails = false
+    func failStop() { stopFails = true }
+    func playEndSound() { playsEndSound = true }
+    func stop() {
+        usesSession = playsEndSound
+        pair.continuation.yield(stopFails ? .failure : .encoderCompleted(duration: 1, peakPowerDBFS: -10))
+    }
     func discard() {}
+    /// Like an end sound, which outlasts the recording by a moment.
+    func waitUntilSessionIsReleased() async {
+        guard usesSession else { return }
+        try? await Task.sleep(for: .milliseconds(100))
+        usesSession = false
+    }
     func emit(_ event: RecordingEvent) { pair.continuation.yield(event) }
 }
 

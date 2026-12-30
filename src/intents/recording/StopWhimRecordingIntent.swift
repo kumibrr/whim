@@ -44,7 +44,9 @@ struct StopWhimRecordingActivityIntent: AudioRecordingIntent, LiveActivityIntent
     @MainActor func perform() async throws -> some IntentResult {
         guard let id = UUID(uuidString: sessionID) else { return .result() }
         let client = try await runtime.service()
-        _ = try await client.stopRecording(sessionID: RecordingSessionID(rawValue: id))
+        _ = try await CaptureEntryService.stop(client) {
+            try await client.stopRecording(sessionID: RecordingSessionID(rawValue: id))
+        }
         return .result()
     }
 }

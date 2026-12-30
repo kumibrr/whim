@@ -141,7 +141,10 @@ private final class NoiseOutputFake: NoiseOutput, @unchecked Sendable {
 private final class NoiseEndSoundFake: EndSound {
     private let log: NoiseLog
     init(log: NoiseLog) { self.log = log }
-    func begin() -> TimeInterval? { log.add("end sound"); return 0.02 }
+    var isActive: Bool { true }
+    func prepare() {}
+    func load() {}
+    func begin(capturing: Bool) -> TimeInterval? { log.add("end sound"); return 0.02 }
     func stop() {}
 }
 

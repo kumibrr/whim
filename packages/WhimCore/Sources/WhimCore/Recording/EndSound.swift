@@ -1,11 +1,18 @@
 import AVFoundation
 import Foundation
+import os
 
 /// A short sound that tells the wearer of a headset that capture has ended.
-/// `begin` runs after the microphone is closed and before the audio session is released.
 public protocol EndSound: Sendable {
-    /// Starts the sound and returns its length, or nil if none should play.
-    func begin() -> TimeInterval?
+    /// The choice made for the current recording. It also decides which audio session capture needs.
+    var isActive: Bool { get }
+    /// Reads the setting once for a new recording.
+    func prepare()
+    /// Gets the sound ready while capture runs, so that it can start at once later.
+    func load()
+    /// Starts the sound and returns its length, or nil if none can play.
+    /// `capturing`: the microphone still runs, so the audio session must stay as it is.
+    func begin(capturing: Bool) -> TimeInterval?
     func stop()
 }
 
@@ -47,8 +54,10 @@ enum WaveFile {
 #if os(iOS)
 /// Plays only when sound goes to a headset, never through the iPhone's own speaker.
 public final class HeadsetEndSound: EndSound, @unchecked Sendable {
+    private static let log = Logger(subsystem: "app.whim", category: "end-sound")
     private let isEnabled: @Sendable () -> Bool
     private let lock = NSLock()
+    private var active = false // Under `lock`, like `player`.
     private var player: AVAudioPlayer?
 
     public init(isEnabled: @escaping @Sendable () -> Bool) { self.isEnabled = isEnabled }
@@ -57,27 +66,69 @@ public final class HeadsetEndSound: EndSound, @unchecked Sendable {
         [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio].contains(port)
     }
 
-    public func begin() -> TimeInterval? {
-        guard isEnabled() else { return nil }
+    public var isActive: Bool { lock.withLock { active } }
+
+    public func prepare() {
+        let enabled = isEnabled()
+        lock.withLock { active = enabled }
+    }
+
+    public func load() {
+        guard isActive else { return }
+        DispatchQueue.global(qos: .utility).async { [self] in
+            guard let player = makePlayer() else { return }
+            player.prepareToPlay()
+            lock.withLock { if active, self.player == nil { self.player = player } }
+        }
+    }
+
+    public func begin(capturing: Bool) -> TimeInterval? {
+        guard isActive else { return nil }
         let session = AVAudioSession.sharedInstance()
-        do {
-            // The session is still active from capture, so this also works on the Lock Screen,
-            // where iOS lets no app start a new exclusive session.
-            try session.setCategory(.playAndRecord, mode: .default,
-                options: [.mixWithOthers, .allowBluetoothHFP, .allowBluetoothA2DP])
-            // Capture's .record category has no output route, so the new route may follow late.
-            for _ in 0..<10 where session.currentRoute.outputs.isEmpty { Thread.sleep(forTimeInterval: 0.05) }
-            guard session.currentRoute.outputs.contains(where: { Self.isHeadset($0.portType) }) else { return nil }
-            let player = try AVAudioPlayer(data: EndSoundTone.wave())
-            guard player.play() else { return nil }
+        if !capturing {
+            // Other than during capture, a headset may now play without lending its microphone.
+            do {
+                try session.setCategory(.playAndRecord, mode: .default,
+                    options: [.mixWithOthers, .allowBluetoothHFP, .allowBluetoothA2DP])
+            } catch { Self.note("category refused: \((error as NSError).code)"); return nil }
+            // The new route may follow late.
+            let hasBluetooth = session.availableInputs?.contains { $0.portType == .bluetoothHFP } == true
+            for _ in 0..<10 {
+                let outputs = session.currentRoute.outputs
+                guard outputs.isEmpty || hasBluetooth, !outputs.contains(where: { Self.isHeadset($0.portType) }) else { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        let outputs = session.currentRoute.outputs.map(\.portType)
+        guard outputs.contains(where: Self.isHeadset) else {
+            Self.note("no headset, capturing \(capturing), outputs \(outputs.map(\.rawValue))")
+            return nil
+        }
+        // A player that was ready before an interruption can refuse, so try a new one as well.
+        for make in [{ self.lock.withLock { self.player } }, makePlayer] {
+            guard let player = make() else { continue }
+            guard player.play() else { Self.note("player refused, capturing \(capturing)"); continue }
             lock.withLock { self.player = player }
+            Self.note("playing, capturing \(capturing), outputs \(outputs.map(\.rawValue))")
             return player.duration
-        } catch { return nil }
+        }
+        return nil
     }
 
     public func stop() {
-        let player = lock.withLock { () -> AVAudioPlayer? in defer { self.player = nil }; return self.player }
+        let player = lock.withLock { () -> AVAudioPlayer? in
+            defer { self.player = nil; active = false }
+            return self.player
+        }
         player?.stop()
     }
+
+    private func makePlayer() -> AVAudioPlayer? {
+        do { return try AVAudioPlayer(data: EndSoundTone.wave()) }
+        catch { Self.note("no player: \((error as NSError).code)"); return nil }
+    }
+
+    /// Technical facts only, because the message is readable in the system log.
+    static func note(_ message: String) { log.notice("\(message, privacy: .public)") }
 }
 #endif
