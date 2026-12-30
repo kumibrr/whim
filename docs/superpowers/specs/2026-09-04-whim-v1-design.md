@@ -127,6 +127,8 @@ A recording shorter than one second with no meaningful audio is automatically di
 
 On launch, Whim examines unfinished Recording Sessions. A playable partial file becomes a recovered Note titled "Recovered recording." The user must review it and explicitly choose Send or Delete. It is never delivered automatically. An unreadable remnant remains represented as a visible local error until the user deletes it.
 
+An `.m4a` file is playable only after its closing step. While recording, iPhone therefore also writes the same audio as ADTS packets, which stay readable when capture is cut off. Recovery copies these packets into an `.m4a` without encoding again.
+
 ### Apple Watch
 
 The Watch records through its own microphone and maintains its own local store. At finalization it immediately starts a direct webhook Attempt when it has usable configuration and also queues the audio and metadata for background transfer to iPhone.
