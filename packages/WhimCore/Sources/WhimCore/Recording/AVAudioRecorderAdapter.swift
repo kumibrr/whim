@@ -62,7 +62,9 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
 
     public override convenience init() {
         #if os(iOS)
-        self.init(makeHardware: { PCMRecorderHardware(url: $0, input: SystemPCMInput()) })
+        self.init(makeHardware: { PCMRecorderHardware(url: $0, input: RestartingPCMInput(
+            // After a switch, iOS offers no usable input format until the session is active again.
+            beforeRestart: { try IPhoneAudioSessionAdapter().activate() }, makeInput: { SystemPCMInput() })) })
         #else
         self.init(makeHardware: { try AVFoundationRecorderHardware(url: $0) })
         #endif

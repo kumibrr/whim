@@ -487,6 +487,21 @@ final class RecordingServiceTests: XCTestCase {
         XCTAssertEqual(noteCount, 0)
     }
 
+    // Break: a mid-recording encoder failure leaves the session open behind a frozen recording screen.
+    func testEncoderFailureWhileRecordingEndsTheSession() async throws {
+        let harness = RecordingHarness()
+        let events = await harness.service.events()
+        let snapshot = try await harness.service.start(source: .iphone)
+
+        await harness.recorder.emit(.failure)
+        // Bounds the wait: without the session ending, this marker arrives first.
+        Task { try await Task.sleep(for: .seconds(1)); await harness.recorder.emit(.peakPower(-1)) }
+
+        await assertNextEvent(.finalizationFailed, from: events)
+        let error = await harness.store.sessionError(id: snapshot.sessionID)
+        XCTAssertEqual(error, .unreadable)
+    }
+
     // Break: termination of the recorder event stream abandons the encoder continuation forever.
     func testEventStreamTerminationResumesStopWithRecoverableError() async throws {
         let harness = RecordingHarness()

@@ -8,6 +8,138 @@ protocol PCMInput: AnyObject, Sendable {
     func stop()
 }
 
+/// Keeps capture going when the microphone changes. iOS reports some changes as an engine
+/// reconfiguration. In others, such as Control Center changing the sample rate of AirPods, the
+/// tap just goes silent while the engine claims to run, so missing buffers are the only signal.
+/// Restarts the input in both cases. If no audio returns, capture ends through the interruption
+/// path, which saves what was recorded. A session interruption, such as a call, is never contested.
+final class RestartingPCMInput: PCMInput, @unchecked Sendable {
+    // iOS can need several seconds to settle on a new microphone, so each attempt waits longer.
+    static let maximumRestarts = 5
+    private let makeInput: @Sendable () -> any PCMInput
+    private let stallTimeout: TimeInterval
+    private let beforeRestart: @Sendable () throws -> Void
+    // Serializes start, restart and stop. Other threads only touch `lastBuffer` and `interrupted`, under `lock`.
+    private let queue = DispatchQueue(label: "app.whim.pcm-input")
+    private let lock = NSLock()
+    private var lastBuffer: TimeInterval = 0
+    private var interrupted = false // Under `lock`.
+    private var observer: NSObjectProtocol?
+    private var hasReceivedAudio = false
+    private var input: (any PCMInput)?
+    private var generation = 0
+    private var restarts = 0
+    private var waitingSince: TimeInterval = 0
+    private var timer: (any DispatchSourceTimer)?
+
+    init(stallTimeout: TimeInterval = 0.5, beforeRestart: @escaping @Sendable () throws -> Void = {},
+         makeInput: @escaping @Sendable () -> any PCMInput) {
+        self.stallTimeout = stallTimeout; self.beforeRestart = beforeRestart; self.makeInput = makeInput
+    }
+
+    func start(receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+               interruption: @escaping @Sendable () -> Void) throws {
+        try queue.sync {
+            restarts = 0
+            hasReceivedAudio = false
+            lock.withLock { lastBuffer = 0; interrupted = false }
+            #if os(iOS)
+            observer = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                object: nil, queue: nil) { [weak self] notification in
+                guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+                self?.sessionInterrupted()
+            }
+            #endif
+            try open(receive: receive, interruption: interruption)
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + stallTimeout, repeating: stallTimeout / 2)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.noteReceivedAudio()
+                guard ProcessInfo.processInfo.systemUptime - self.waitingSince > self.allowedSilence else { return }
+                self.restart(receive: receive, interruption: interruption)
+            }
+            self.timer = timer
+            timer.resume()
+        }
+    }
+
+    func stop() { queue.sync { close() } }
+
+    /// AVAudioRecorderAdapter ends the recording. This only keeps a restart from taking the microphone back.
+    func sessionInterrupted() {
+        lock.withLock { interrupted = true }
+        queue.async { [weak self] in self?.close() }
+    }
+
+    // Everything below runs on `queue`.
+    private var allowedSilence: TimeInterval {
+        // A Bluetooth microphone can take a second or two to deliver its first buffer.
+        if restarts == 0 { return hasReceivedAudio ? stallTimeout : stallTimeout * 6 }
+        return stallTimeout * Double(min(restarts, 4))
+    }
+
+    private func noteReceivedAudio() {
+        let last = lock.withLock { lastBuffer }
+        guard last > waitingSince else { return }
+        waitingSince = last
+        restarts = 0
+        hasReceivedAudio = true
+    }
+
+    private func open(receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+                      interruption: @escaping @Sendable () -> Void) throws {
+        generation += 1
+        let current = generation
+        let input = makeInput()
+        self.input = input
+        defer { waitingSince = ProcessInfo.processInfo.systemUptime }
+        try input.start(receive: { [weak self] buffer in
+            self?.lock.withLock { self?.lastBuffer = ProcessInfo.processInfo.systemUptime }
+            receive(buffer)
+        }, interruption: { [weak self] in
+            self?.queue.async {
+                guard let self, self.generation == current else { return }
+                self.noteReceivedAudio()
+                self.restart(receive: receive, interruption: interruption)
+            }
+        })
+    }
+
+    private func restart(receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+                         interruption: @escaping @Sendable () -> Void) {
+        guard !isInterrupted else { return }
+        guard restarts < Self.maximumRestarts else {
+            close()
+            interruption()
+            return
+        }
+        restarts += 1
+        input?.stop()
+        input = nil
+        // A failed start is retried by the timer, because a switch can take a moment to settle.
+        waitingSince = ProcessInfo.processInfo.systemUptime
+        do {
+            try beforeRestart()
+            guard !isInterrupted else { return }
+            try open(receive: receive, interruption: interruption)
+        } catch {}
+    }
+
+    private var isInterrupted: Bool { lock.withLock { interrupted } }
+
+    private func close() {
+        generation += 1
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        timer?.cancel()
+        timer = nil
+        input?.stop()
+        input = nil
+    }
+}
+
 final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
     private let input: any PCMInput
     private let url: URL
@@ -67,6 +199,11 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
 
     // Called under lock: encoding and analysis consume the same converted mono PCM.
     private func convert(_ input: AVAudioPCMBuffer?) throws {
+        if let input, let current = converter, input.format != current.inputFormat {
+            // The input changed its format mid-capture: flush the old converter, then continue the same file.
+            try convert(nil)
+            converter = nil
+        }
         if converter == nil, let input {
             converter = AVAudioConverter(from: input.format, to: outputFormat)
             converter?.primeMethod = .none
@@ -76,7 +213,6 @@ final class PCMRecorderHardware: AudioRecorderHardware, @unchecked Sendable {
             if input == nil { return }
             throw AVAudioRecorderAdapterError.couldNotStart
         }
-        if let input, input.format != converter.inputFormat { throw AVAudioRecorderAdapterError.couldNotStart }
         let capacity = input.map { Int(ceil(Double($0.frameLength) * 16000 / $0.format.sampleRate)) + 128 } ?? 4096
         guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(capacity)) else {
             throw AVAudioRecorderAdapterError.couldNotStart
@@ -156,8 +292,7 @@ final class SystemPCMInput: PCMInput, @unchecked Sendable {
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
             object: engine, queue: nil) { [weak self] _ in
                 guard let self, self.lock.withLock({ self.active }) else { return }
-                // A route-driven engine reconfiguration ends capture through the
-                // existing interruption/finalization path, preserving captured audio.
+                // The engine has stopped. RestartingPCMInput restarts capture on the new route.
                 interruption()
             }
         do {
