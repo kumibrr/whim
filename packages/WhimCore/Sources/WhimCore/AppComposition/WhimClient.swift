@@ -281,13 +281,16 @@ public struct PreferenceInput: Equatable, Sendable {
     public let transcriptionLocaleIdentifier: String?
     public let watchRecording: WatchRecordingPreferences
     public let watchRecordingRevision: UInt64
+    /// Play a short sound in connected headphones when an iPhone recording ends.
+    public let endSoundEnabled: Bool
     public init(retentionPolicy: RetentionPolicy, transcriptionEnabled: Bool,
                 transcriptionLocaleIdentifier: String?, watchRecording: WatchRecordingPreferences = .default,
-                watchRecordingRevision: UInt64 = 0) {
+                watchRecordingRevision: UInt64 = 0, endSoundEnabled: Bool = true) {
         self.retentionPolicy = retentionPolicy; self.transcriptionEnabled = transcriptionEnabled
         self.transcriptionLocaleIdentifier = transcriptionLocaleIdentifier
         self.watchRecording = watchRecording
         self.watchRecordingRevision = watchRecordingRevision
+        self.endSoundEnabled = endSoundEnabled
     }
     public static let `default` = PreferenceInput(retentionPolicy: .thirtyDays,
         transcriptionEnabled: true, transcriptionLocaleIdentifier: nil)
@@ -295,13 +298,14 @@ public struct PreferenceInput: Equatable, Sendable {
     func replacingWatchRecording(_ value: WatchRecordingPreferences, revision: UInt64) -> Self {
         .init(retentionPolicy: retentionPolicy, transcriptionEnabled: transcriptionEnabled,
             transcriptionLocaleIdentifier: transcriptionLocaleIdentifier,
-            watchRecording: value, watchRecordingRevision: revision)
+            watchRecording: value, watchRecordingRevision: revision, endSoundEnabled: endSoundEnabled)
     }
 }
 
 extension PreferenceInput: Codable {
     private enum CodingKeys: String, CodingKey {
         case retentionPolicy, transcriptionEnabled, transcriptionLocaleIdentifier, watchRecording, watchRecordingRevision
+        case endSoundEnabled
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -315,7 +319,8 @@ extension PreferenceInput: Codable {
             transcriptionLocaleIdentifier: try values.decodeIfPresent(String.self,
                 forKey: .transcriptionLocaleIdentifier),
             watchRecording: try values.decodeIfPresent(WatchRecordingPreferences.self, forKey: .watchRecording) ?? .default,
-            watchRecordingRevision: try values.decodeIfPresent(UInt64.self, forKey: .watchRecordingRevision) ?? 0)
+            watchRecordingRevision: try values.decodeIfPresent(UInt64.self, forKey: .watchRecordingRevision) ?? 0,
+            endSoundEnabled: try values.decodeIfPresent(Bool.self, forKey: .endSoundEnabled) ?? true)
     }
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -324,6 +329,7 @@ extension PreferenceInput: Codable {
         try values.encode(transcriptionLocaleIdentifier, forKey: .transcriptionLocaleIdentifier)
         try values.encode(watchRecording, forKey: .watchRecording)
         try values.encode(watchRecordingRevision, forKey: .watchRecordingRevision)
+        try values.encode(endSoundEnabled, forKey: .endSoundEnabled)
     }
 }
 

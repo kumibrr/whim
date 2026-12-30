@@ -3,13 +3,14 @@ import WhimCore
 import WhimIPhone
 
 enum SettingsSection: String, CaseIterable, Hashable {
-    case webhook, webhookErrors = "webhook-errors", audio, titles, permissions, watch, quickCapture = "quick-capture"
-    var isEditable: Bool { [.webhook, .audio, .titles, .watch].contains(self) }
+    case webhook, webhookErrors = "webhook-errors", endSound = "end-sound", audio, titles, permissions, watch, quickCapture = "quick-capture"
+    var isEditable: Bool { [.webhook, .endSound, .audio, .titles, .watch].contains(self) }
     var title: String {
         switch self {
         case .quickCapture: "Configure action button"
         case .webhook: "Webhook"
         case .webhookErrors: "Webhook errors"
+        case .endSound: "End sound"
         case .audio: "Audio retention"
         case .titles: "On-device titles"
         case .permissions: "Permissions"
@@ -21,6 +22,7 @@ enum SettingsSection: String, CaseIterable, Hashable {
         case .quickCapture: "button.vertical.left.press"
         case .webhook: "link"
         case .webhookErrors: "exclamationmark.triangle"
+        case .endSound: "headphones"
         case .audio: "waveform"
         case .titles: "text.bubble"
         case .permissions: "hand.raised"
@@ -96,6 +98,7 @@ struct PreferencesView: View {
     private func summary(_ section: SettingsSection) -> String {
         switch section {
         case .webhook: settings.webhook.map { destinationLabel($0.destination) } ?? "Not configured"
+        case .endSound: settings.preferences.endSoundEnabled ? "On" : "Off"
         case .audio: retentionChoices.first { $0.0 == settings.preferences.retentionPolicy }?.1 ?? ""
         case .titles: settings.preferences.transcriptionEnabled ? "On" : "Off"
         case .webhookErrors, .permissions, .quickCapture: ""
@@ -156,6 +159,11 @@ struct SettingsSectionView: View {
             }
             ForEach(errorLog.entries) { entry in webhookError(entry) }
             footnote("Failed deliveries and configuration tests, with secrets redacted. Delivery entries are removed with their Note; test entries are cleared by Reset Whim.")
+        case .endSound:
+            Toggle("Sound when a recording ends", isOn: $editor.endSoundEnabled)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("end-sound-enabled")
+            footnote("Plays in connected headphones only, also when a recording ends by itself. Applies to iPhone recordings.")
         case .audio:
             AudioRetentionControl(editor: editor)
             footnote("Unsent and recovered Notes are always kept until you delete them. Timeline metadata remains after audio expires.")

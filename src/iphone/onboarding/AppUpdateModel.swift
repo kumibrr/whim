@@ -93,7 +93,7 @@ public struct AppUpdate: Identifiable, Equatable, Sendable {
                     transcriptionEnabled: latest.transcriptionEnabled,
                     transcriptionLocaleIdentifier: latest.transcriptionLocaleIdentifier,
                     watchRecording: .init(autoStopEnabled: editor.watchAutoStopEnabled, silenceDurationSeconds: editor.watchSilenceDurationSeconds),
-                    watchRecordingRevision: latest.watchRecordingRevision)
+                    watchRecordingRevision: latest.watchRecordingRevision, endSoundEnabled: latest.endSoundEnabled)
                 if input != latest { try await client.updatePreferences(input) }
             } catch is CancellationError { return } catch {
                 if generation == revision { loadError = IPhoneError(error) }

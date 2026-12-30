@@ -38,6 +38,28 @@ import WhimCore
         XCTAssertEqual(unchanged, updated)
     }
 
+    // Break: switching the end sound off is not saved, or resets another choice.
+    func testEndSoundIsOnUntilSwitchedOff() async throws {
+        let h = try WhimFacadeHarness()
+        defer { h.remove() }
+        let client = h.makeService()
+        let before = try await client.settings().preferences
+        let editor = SettingsEditor(client: client, preferences: before)
+        XCTAssertTrue(editor.endSoundEnabled)
+        editor.endSoundEnabled = false
+        XCTAssertTrue(editor.canSave)
+        await editor.save()
+        XCTAssertNil(editor.error)
+        let saved = try await client.settings().preferences
+        XCTAssertFalse(saved.endSoundEnabled)
+        XCTAssertEqual(saved.retentionPolicy, before.retentionPolicy)
+        XCTAssertEqual(saved.watchRecording, before.watchRecording)
+        editor.watchSilenceDurationSeconds = 5
+        await editor.save()
+        let later = try await client.settings().preferences
+        XCTAssertFalse(later.endSoundEnabled)
+    }
+
     func testLanguageDefaultsToDeviceLanguageAndKeepsFollowingItWhenSaved() async throws {
         let harness = try WhimFacadeHarness()
         defer { harness.remove() }

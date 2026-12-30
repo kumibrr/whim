@@ -1086,19 +1086,25 @@ public enum WhimProductionComposition {
             permissions = DebugWatchPermissions()
         }
         #endif
+        let preferences = try UserDefaultsPreferenceStore(suiteName: suiteName)
+        #if os(iOS)
+        let endSound: (any EndSound)? = HeadsetEndSound(isEnabled: { ((try? preferences.load()) ?? .default).endSoundEnabled })
+        #else
+        let endSound: (any EndSound)? = nil
+        #endif
         let recorder: any AudioRecorder
         #if DEBUG && os(watchOS)
         if watchTestID != nil {
             recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments)
                 ?? DebugFixtureRecorder(fixture: configurationTestFixtureURL(bundle: bundle))
         } else {
-            recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter()
+            recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter(endSound: endSound)
         }
         #elseif DEBUG
         if benchmark != nil { recorder = DebugFixtureRecorder(fixture: try configurationTestFixtureURL(bundle: bundle)) }
-        else { recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter() }
+        else { recorder = try DebugFixtureRecorder.from(arguments: ProcessInfo.processInfo.arguments) ?? AVAudioRecorderAdapter(endSound: endSound) }
         #else
-        recorder = AVAudioRecorderAdapter()
+        recorder = AVAudioRecorderAdapter(endSound: endSound)
         #endif
         let files = try AudioFileStore(root: root.appendingPathComponent("Audio"), closeWriter: { _ in })
         #if DEBUG
@@ -1116,7 +1122,6 @@ public enum WhimProductionComposition {
         #else
         let transcriber: any Transcriber = UnavailableTranscriber()
         #endif
-        let preferences = try UserDefaultsPreferenceStore(suiteName: suiteName)
         let preferenceAwareTranscriber = PreferenceAwareTranscriber(base: transcriber, preferences: preferences)
         let title = TitleService(transcriber: preferenceAwareTranscriber, store: store, locale: {
             let input = (try? preferences.load()) ?? .default

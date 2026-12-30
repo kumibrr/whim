@@ -52,30 +52,36 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
     private let operationLock = NSLock()
     private let makeHardware: AudioRecorderHardwareFactory
     private let deactivateSessionOverride: (@Sendable () -> Void)?
+    private let endSound: (any EndSound)?
     private let eventStream: AsyncStream<RecordingEvent>
     private let continuation: AsyncStream<RecordingEvent>.Continuation
     private var hardware: (any AudioRecorderHardware)?
     private var generation: UUID?
     private var meterTask: Task<Void, Never>?
     private var maximumPeakPowerDBFS: Float = -160
+    private var failed = false // Under `lock`: capture broke and awaits discard().
     private var notificationTokens: [NSObjectProtocol] = []
 
-    public override convenience init() {
+    public override convenience init() { self.init(endSound: nil) }
+
+    public convenience init(endSound: (any EndSound)?) {
         #if os(iOS)
         self.init(makeHardware: { PCMRecorderHardware(url: $0, input: RestartingPCMInput(
             // After a switch, iOS offers no usable input format until the session is active again.
-            beforeRestart: { try IPhoneAudioSessionAdapter().activate() }, makeInput: { SystemPCMInput() })) })
+            beforeRestart: { try IPhoneAudioSessionAdapter().activate() }, makeInput: { SystemPCMInput() })) }, endSound: endSound)
         #else
-        self.init(makeHardware: { try AVFoundationRecorderHardware(url: $0) })
+        self.init(makeHardware: { try AVFoundationRecorderHardware(url: $0) }, endSound: endSound)
         #endif
     }
 
     public init(
         makeHardware: @escaping AudioRecorderHardwareFactory,
-        deactivateSession: (@Sendable () -> Void)? = nil
+        deactivateSession: (@Sendable () -> Void)? = nil,
+        endSound: (any EndSound)? = nil
     ) {
         self.makeHardware = makeHardware
         self.deactivateSessionOverride = deactivateSession
+        self.endSound = endSound
         let pair = AsyncStream.makeStream(of: RecordingEvent.self)
         eventStream = pair.stream
         continuation = pair.continuation
@@ -93,6 +99,7 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
 
     public func start(at url: URL) async throws {
         try operationLock.withLock {
+            endSound?.stop()
             #if os(watchOS)
             try WatchAudioSessionAdapter().activate()
             #elseif os(iOS)
@@ -112,6 +119,7 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
                     self.hardware = hardware
                     self.generation = generation
                     maximumPeakPowerDBFS = -160
+                    failed = false
                 }
                 guard hardware.prepareToRecord(), hardware.record() else {
                     clear(generation: generation)
@@ -141,6 +149,8 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
     }
 
     public func discard() async {
+        // A capture that broke ends here too. Its speaker did not choose to stop, so they should hear it.
+        let broke = lock.withLock { defer { failed = false }; return failed }
         operationLock.withLock {
             let current = lock.withLock { () -> ((any AudioRecorderHardware)?, Task<Void, Never>?) in
                 let current = (hardware, meterTask)
@@ -153,8 +163,9 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
             current.1?.cancel()
             current.0?.stop()
             _ = current.0?.deleteRecording()
-            deactivateAudioSession()
+            if !broke { deactivateAudioSession() }
         }
+        if broke { releaseSessionAfterSound() }
     }
 
     private func handle(_ event: AudioRecorderHardwareEvent, generation: UUID) {
@@ -166,21 +177,27 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
                 meterTask = nil
                 self.hardware = nil
                 self.generation = nil
+                failed = !successfully
                 return terminal
             }
             guard let (meterTask, duration, peak) = terminal else { return }
             meterTask?.cancel()
-            deactivateAudioSessionIfIdle()
             if successfully {
+                releaseSessionAfterSound()
                 continuation.yield(.encoderCompleted(duration: duration, peakPowerDBFS: peak))
             } else {
+                // RecordingService discards this capture next, which releases the session.
                 continuation.yield(.failure)
             }
         case .interrupted:
             guard lock.withLock({ self.generation == generation }) else { return }
             continuation.yield(.interruption)
         case .failed:
-            let isCurrent = lock.withLock { self.generation == generation }
+            let isCurrent = lock.withLock { () -> Bool in
+                guard self.generation == generation else { return false }
+                failed = true
+                return true
+            }
             guard isCurrent else { return }
             cancelMetering(generation: generation)
             continuation.yield(.failure)
@@ -253,12 +270,28 @@ public final class AVAudioRecorderAdapter: NSObject, AudioRecorder, @unchecked S
         #endif
     }
 
+    /// Saving and delivery do not wait for the sound. A new capture cuts it short and keeps the session.
+    private func releaseSessionAfterSound() {
+        guard let endSound else { deactivateAudioSessionIfIdle(); return }
+        Task.detached(priority: .userInitiated) { [self] in
+            let duration = operationLock.withLock { isIdle ? endSound.begin() : nil }
+            if let duration { try? await Task.sleep(for: .seconds(duration + 0.1)) }
+            operationLock.withLock {
+                guard isIdle else { return }
+                endSound.stop()
+                deactivateAudioSession()
+            }
+        }
+    }
+
+    private var isIdle: Bool { lock.withLock { hardware == nil } }
+
     private func deactivateAudioSessionIfIdle() {
         if Thread.isMainThread {
             Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 self.operationLock.withLock {
-                    guard self.lock.withLock({ self.hardware == nil }) else { return }
+                    guard self.isIdle else { return }
                     self.deactivateAudioSession()
                 }
             }
