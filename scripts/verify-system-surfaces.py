@@ -80,12 +80,11 @@ for bundle in [iphone, watch]:
         assert actions['StopWhimRecordingIntent']['openAppWhenRun'] is False
         extension = json.loads((iphone / 'PlugIns/WhimLiveActivity.appex/Metadata.appintents/extract.actionsdata').read_text())['actions']
         for metadata_actions in [actions, extension]:
-            assert 'OpenIPhoneRecorderIntent' in metadata_actions, 'iPhone control needs an app-opening action to stay off Apple Watch'
-            control = metadata_actions['OpenIPhoneRecorderIntent']
-            assert 'com.apple.link.systemProtocol.OpenEntity' in control.get('systemProtocols', [])
-            assert control['supportedModes'] == 2, 'iPhone control must require foreground execution'
-            assert control['openAppWhenRun'] is True, 'iOS 18 must open Whim for the control'
-            assert control['allowedTargets'] == [{'type': 1}], 'iPhone control must execute in the main app'
+            # A control drawn before an update can still perform the earlier app-opening action.
+            assert 'OpenIPhoneRecorderIntent' in metadata_actions, 'iPhone: missing the earlier control action'
+            assert metadata_actions['RecordWhimIntent']['authenticationPolicy'] == 0, 'iPhone control must record while locked'
+            assert metadata_actions['RecordWhimIntent']['openAppWhenRun'] is False, 'iPhone control must not open Whim'
+            assert 'com.apple.link.systemProtocol.AudioRecording' in metadata_actions['RecordWhimIntent']['systemProtocols']
             # LiveActivityIntent routes the recording shortcuts and Live Activity Stop to the app process.
             for intent in ['RecordWhimIntent', 'StopWhimRecordingIntent', 'StopWhimRecordingActivityIntent']:
                 assert 'com.apple.link.systemProtocol.SessionStarting' in metadata_actions[intent]['systemProtocols'], f'{intent} must run in the app process'

@@ -65,9 +65,9 @@ Expected: one intelligible saved Note per stopped Recording Session, correct sou
 
 ## 2. Lock Screen control
 
-Customize the iPhone Lock Screen and replace a bottom control with Whim's Record a Whim. Lock the iPhone, cover Face ID, and activate the control. Authenticate when prompted, then speak. Return to the Lock Screen and use the Live Activity's Stop. Unlock and play the Note.
+Customize the iPhone Lock Screen and replace a bottom control with Whim's Record a Whim. Lock the iPhone, cover Face ID, and activate the control, then speak. Use the Live Activity's Stop. Unlock and play the Note.
 
-Expected: Whim opens and begins recording after authentication. Stop saves exactly one playable Note and removes the activity. Repeat with Whim warm, terminated, and offline. See [Lock Screen entry procedures](iphone-system-entry-points.e2e.test.md).
+Expected: recording begins while the iPhone stays locked, and Whim does not open. Stop saves exactly one playable Note and removes the activity. Repeat with Whim warm, terminated, and offline. See [Lock Screen entry procedures](iphone-system-entry-points.e2e.test.md).
 
 ## 3. Action button
 

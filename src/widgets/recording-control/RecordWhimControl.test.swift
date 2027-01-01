@@ -29,12 +29,15 @@ import UIKit
 import WhimCore
 
 @MainActor final class RecordWhimControlTests: XCTestCase {
-    func testControlRequiresTheIPhoneAppAndLocalAuthentication() {
+    // Break: the Lock Screen control asks for Face ID or shows the app before it records.
+    func testControlRecordsInTheBackgroundWithoutAuthentication() {
         let action = type(of: RecordWhimControl().action)
-        XCTAssertTrue(action.openAppWhenRun)
-        XCTAssertEqual(action.authenticationPolicy, .requiresLocalDeviceAuthentication)
+        XCTAssertFalse(action.openAppWhenRun)
+        XCTAssertEqual(action.authenticationPolicy, .alwaysAllowed)
+        XCTAssertTrue((action as Any) is any AudioRecordingIntent.Type, "iOS lets only a recording intent use the microphone in the background")
+        XCTAssertTrue((action as Any) is any LiveActivityIntent.Type, "The widget extension must not perform the intent")
         if #available(iOS 26, *) {
-            XCTAssertEqual(action.supportedModes, .foreground(.immediate))
+            XCTAssertEqual(action.supportedModes, [.background, .foreground(.dynamic)])
         }
     }
 
@@ -46,7 +49,7 @@ import WhimCore
         await permissions.grant()
         let client = fixture.makeService(permissions: permissions)
         let runtime = WhimRuntime(make: { client })
-        let control = RecordWhimControl(action: OpenIPhoneRecorderIntent(runtime: runtime))
+        let control = RecordWhimControl(action: RecordWhimIntent(runtime: runtime))
         _ = try await control.action.perform()
         let first = try await client.activeRecording()
         _ = try await control.action.perform()
