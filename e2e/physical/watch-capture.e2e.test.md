@@ -52,8 +52,9 @@ capture in this acceptance run.
    microphone guidance and leaves the recorder idle.
 5. On watchOS 26 and later, restore microphone access and assign Whim's
    **Record a Whim** control under Action Button → Action → Control. Verify
-   the Watch tile displays the compact Whim logo above **Record a Whim** and
-   Whim is absent from **From your iPhone** with its companion app installed. If
+   the Watch tile displays the compact Whim logo above **Record a Whim**. With
+   the companion app installed, note whether **From your iPhone** also lists Whim;
+   that control records on the iPhone. If
    the previous assignment used the mirrored iPhone control, select the Watch
    control again. Disconnect the iPhone and repeat steps 2 and 3 with this
    assignment. Expect capture to work on the Watch and the saved Note to follow

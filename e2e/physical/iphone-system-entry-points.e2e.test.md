@@ -12,11 +12,11 @@ Record the build commit, signing identity, iPhone model, iOS version, paired Wat
 4. In Settings → Action Button → Shortcut, select **Record a Whim** for Whim. Verify **Stop Whim Recording** is separately discoverable in Shortcuts.
 5. For the paired Watch, allow Live Activities/Smart Stack presentation and install Whim's complication on a supported face.
 
-## LS-1 — Authenticate and start from the Lock Screen
+## LS-1 — Start from the locked iPhone
 
-Lock the iPhone after its first unlock since restart. Cover Face ID to avoid accidental authentication. Activate the Whim Lock Screen control, then authenticate. Speak a short phrase, return to the Lock Screen, and press **Stop** in the Live Activity. Unlock and play the resulting Note.
+Lock the iPhone after its first unlock since restart. Cover Face ID to avoid accidental authentication. Activate the Whim Lock Screen control, speak a short phrase, and press **Stop** in the Live Activity. Unlock and play the resulting Note.
 
-Expected: Whim opens and capture begins after authentication. The Live Activity shows advancing elapsed time and Stop. One playable Note contains the phrase and the activity disappears after Stop.
+Expected: capture begins while the iPhone stays locked, and Whim does not open. The Live Activity shows advancing elapsed time and Stop. One playable Note contains the phrase and the activity disappears after Stop.
 
 Evidence: external video showing lock state, activation, elapsed time, Stop, and playback; note the device/OS. Repeat with Whim already running, after ordinary process termination, and offline.
 
@@ -36,9 +36,8 @@ Island becomes compact; the system's expanded toast must not be counted as absen
 feedback if it already shows the recording. Speak immediately and play the saved
 Note to check initial speech preservation. Repeat each condition three times.
 
-Expected: the Control Center control opens Whim. The Action-button shortcut can
-record while the app is in the background. Treat a repeated multi-second blank
-interval after any required authentication as a failure and record the timings and build
+Expected: capture needs no foreground navigation and feedback is prompt. Treat a
+repeated multi-second blank interval as a failure; record the timings and build
 instead of inferring responsiveness from intent completion. Where development
 traces are available, distinguish OS dispatch, intent entry, activity request,
 first rendered content, and microphone onset. The iPhone 18 Pro simulator showed

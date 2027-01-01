@@ -67,7 +67,7 @@ struct IPhoneRootView: View {
                         return
                     }
                     if url.host == "record-control" {
-                        await model.perform { _ = try await OpenIPhoneRecorderIntent(runtime: .shared).perform() }
+                        await model.perform { _ = try await RecordWhimIntent().perform() }
                         return
                     }
                 }

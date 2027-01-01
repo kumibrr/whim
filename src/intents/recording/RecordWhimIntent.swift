@@ -33,31 +33,48 @@ struct RecordWhimIntent: AppIntent {
     @available(iOS 26.0, *)
     static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
     @Dependency(default: WhimRuntime.shared) private var runtime: WhimRuntime
-    init() {}
-    init(runtime: WhimRuntime) { self.runtime = runtime }
+    private let notice: any RecordingNoticeShowing
+    // iOS sets dependencies only for an intent it performs itself, so set this one here.
+    init() { self.init(runtime: .shared) }
+    init(runtime: WhimRuntime, notice: any RecordingNoticeShowing = RecordingNoticeAdapter()) {
+        self.notice = notice
+        self.runtime = runtime
+    }
     func perform() async throws -> some IntentResult {
         #if WHIM_WIDGET_EXTENSION
         try requireRecordingHostProcess()
         return .result()
         #else
-        let result: CaptureEntryResult
         do {
-            let client = try await runtime.service()
-            let entry = CaptureEntryService(client: client, source: .iphone)
-            if try await client.activeRecording() != nil {
-                _ = try await entry.stop()
-                return .result()
-            }
-            result = try await entry.record()
+            try await toggle()
         } catch {
-            throw needsToContinueInForegroundError("Whim could not update the recording. Open Whim to check microphone access and Live Activity settings.")
-        }
-        if case .openAppForMicrophonePermission = result {
-            throw needsToContinueInForegroundError("Open Whim to allow microphone access and start recording.")
+            let needsMicrophone = error as? WhimServiceError == .permissionDenied
+            // First, because the iPhone may be locked and nobody may unlock it.
+            await notice.show(needsMicrophone ? .needsMicrophone : .notStarted)
+            let message: IntentDialog = needsMicrophone
+                ? "Open Whim to allow microphone access and start recording."
+                : "Whim could not update the recording. Open Whim to check microphone access and Live Activity settings."
+            guard #available(iOS 26, *) else { throw needsToContinueInForegroundError(message) }
+            // A control shows no error, so go to Whim without asking.
+            do { try await continueInForeground(message, alwaysConfirm: false) }
+            catch { throw needsToContinueInForegroundError(message) }
         }
         return .result()
         #endif
     }
+
+    #if !WHIM_WIDGET_EXTENSION
+    private func toggle() async throws {
+        let client = try await runtime.service()
+        let entry = CaptureEntryService(client: client, source: .iphone)
+        if try await client.activeRecording() != nil {
+            _ = try await entry.stop()
+            return
+        }
+        if case .openAppForMicrophonePermission = try await entry.record() { throw WhimServiceError.permissionDenied }
+        await notice.clear()
+    }
+    #endif
     #endif
 }
 
@@ -65,13 +82,14 @@ struct RecordWhimIntent: AppIntent {
 /// Routes the recording shortcut to the app's microphone owner.
 extension RecordWhimIntent: AudioRecordingIntent, LiveActivityIntent {}
 
+/// The control's action before it recorded in the background. A control that iOS drew before
+/// an update can still perform it.
 struct OpenIPhoneRecorderIntent: OpenIntent {
     static let title: LocalizedStringResource = "Record a Whim"
     static var isDiscoverable: Bool { false }
     static var openAppWhenRun: Bool { true }
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
 
-    // watchOS omits paired-iPhone controls that require the iPhone app to open.
     @available(iOS 26.0, *)
     static var supportedModes: IntentModes { .foreground(.immediate) }
 
@@ -90,7 +108,8 @@ struct OpenIPhoneRecorderIntent: OpenIntent {
 
     #if !WHIM_WIDGET_EXTENSION
     private let record: RecordWhimIntent
-    init() { record = RecordWhimIntent() }
+    // iOS sets dependencies only for the intent it performs itself, not for one inside it.
+    init() { self.init(runtime: .shared) }
     init(runtime: WhimRuntime) { record = RecordWhimIntent(runtime: runtime) }
 
     func perform() async throws -> some IntentResult {

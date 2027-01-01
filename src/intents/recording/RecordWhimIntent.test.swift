@@ -89,24 +89,45 @@ import XCTest
         await permissions.grant()
         let client = fixture.makeService(permissions: permissions, activity: UnavailableActivity())
         let runtime = WhimRuntime(make: { client })
+        let notice = NoticeSpy()
         do {
-            _ = try await RecordWhimIntent(runtime: runtime).perform()
+            _ = try await RecordWhimIntent(runtime: runtime, notice: notice).perform()
             XCTFail("Unavailable Live Activity must request foreground recovery")
         } catch { XCTAssertTrue(error is AppIntentError) }
         let recording = try await client.activeRecording()
         XCTAssertNil(recording)
+        let shown = await notice.shown
+        XCTAssertEqual(shown, [.notStarted], "A locked iPhone must say that nothing is being recorded")
     }
     func testMissingPermissionRequestsForegroundWithoutStartingCapture() async throws {
         let fixture = try WhimFacadeHarness()
         defer { fixture.remove() }
         let client = fixture.makeService(permissions: DeniedFacadePermissions())
         let runtime = WhimRuntime(make: { client })
+        let notice = NoticeSpy()
         do {
-            _ = try await RecordWhimIntent(runtime: runtime).perform()
+            _ = try await RecordWhimIntent(runtime: runtime, notice: notice).perform()
             XCTFail("Missing permission must request foreground continuation")
         } catch { XCTAssertTrue(error is AppIntentError) }
         let recording = try await client.activeRecording()
         XCTAssertNil(recording)
+        let shown = await notice.shown
+        XCTAssertEqual(shown, [.needsMicrophone])
+    }
+
+    // Break: an old "did not start" notice stays on the Lock Screen while Whim records.
+    func testAStartedRecordingRemovesAnEarlierNotice() async throws {
+        let fixture = try WhimFacadeHarness()
+        defer { fixture.remove() }
+        let permissions = MutablePermissions()
+        await permissions.grant()
+        let client = fixture.makeService(permissions: permissions)
+        let notice = NoticeSpy()
+        await notice.show(.notStarted)
+        _ = try await RecordWhimIntent(runtime: WhimRuntime(make: { client }), notice: notice).perform()
+        let shown = await notice.shown
+        XCTAssertEqual(shown, [])
+        try await client.discardRecording()
     }
 }
 
@@ -121,4 +142,10 @@ private struct UnavailableActivity: RecordingActivityManaging {
     func start(_ recording: RecordingSnapshot) async throws { throw CocoaError(.featureUnsupported) }
     func update(sessionID: RecordingSessionID, signal: RecordingSignal) async {}
     func end(sessionID: RecordingSessionID) async {}
+}
+
+private actor NoticeSpy: RecordingNoticeShowing {
+    private(set) var shown: [RecordingNotice] = []
+    func show(_ notice: RecordingNotice) { shown.append(notice) }
+    func clear() { shown = [] }
 }

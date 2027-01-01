@@ -67,6 +67,7 @@ let productionSources = [
     "Recording/WatchAudioSessionAdapter.swift",
     "Recording/IPhoneAudioSessionAdapter.swift",
     "Recording/RecordingLimits.swift",
+    "Recording/RecordingNotice.swift",
     "Recording/RecordingService.swift",
     "Recording/RecordingSessionID.swift",
     "Recovery/RecoveryScanner.swift",
