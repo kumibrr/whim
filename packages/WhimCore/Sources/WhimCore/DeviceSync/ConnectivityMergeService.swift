@@ -502,16 +502,7 @@ public actor ConnectivityMergeService {
         // journal pending until it is available; reachability is not required.
         guard let transport, transport.isActivated, transport.isAvailable else { return }
         let current = try generation()
-        for pending in try journal.outgoing() {
-            guard pending.envelope.generation == current else {
-                try journal.submitted(pending.envelope.messageID); continue
-            }
-            if let file = pending.file {
-                if FileManager.default.fileExists(atPath: file.path) { try transport.transferFile(at: file, metadata: pending.envelope) }
-            } else { try transport.transfer(pending.envelope) }
-            if case .acknowledgement = pending.envelope.payload { try journal.acknowledge(pending.envelope.messageID) }
-            else { try journal.submitted(pending.envelope.messageID) }
-        }
+        try submit(journal.outgoing(), generation: current, through: transport)
         guard device == .iphone, let credentials, let revision = try await store.latestConfigurationRevision() else { return }
         let identity = String(current.counter) + current.origin.uuidString + revision.id.rawValue.uuidString
         guard lastConfigurationContext != identity, let secret = try await credentials.credentials(for: revision.id) else { return }
@@ -521,6 +512,29 @@ public actor ConnectivityMergeService {
               lastConfigurationContext != identity, transport.isActivated, transport.isAvailable else { return }
         try transport.updateContext(.init(generation: current, payload: .configuration(revision)), credentials: secret)
         lastConfigurationContext = identity
+    }
+
+    private func submit(_ outgoing: [ConnectivityJournal.Outgoing], generation: ResetGeneration,
+                        through transport: any PeerTransport) throws {
+        guard !outgoing.isEmpty else { return }
+        var submitted: [UUID] = [], acknowledged: [UUID] = []
+        let result = Result {
+            try transport.withTransferBatch {
+                for pending in outgoing {
+                    guard pending.envelope.generation == generation else {
+                        submitted.append(pending.envelope.messageID); continue
+                    }
+                    if let file = pending.file {
+                        if FileManager.default.fileExists(atPath: file.path) { try transport.transferFile(at: file, metadata: pending.envelope) }
+                    } else { try transport.transfer(pending.envelope) }
+                    if case .acknowledgement = pending.envelope.payload { acknowledged.append(pending.envelope.messageID) }
+                    else { submitted.append(pending.envelope.messageID) }
+                }
+            }
+        }
+        // Keep what the system accepted even if a later message failed.
+        try journal.settle(submitted: submitted, acknowledged: acknowledged)
+        try result.get()
     }
 
     public func activated() async throws {

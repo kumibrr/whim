@@ -4,21 +4,26 @@ import GRDB
 public enum WhimStoreError: Error { case missingNote, deletedNote, notEligible, invalidEvent, unsupportedOperation }
 
 public actor SQLiteWhimStore: WhimStore {
-    private let database: DatabaseQueue
+    private let database: GuardedDatabase
     private let now: @Sendable () -> Date
     private var isConnected = true
 
-    init(database: DatabaseQueue, now: @escaping @Sendable () -> Date) {
-        self.database = database
+    init(database: DatabaseQueue, now: @escaping @Sendable () -> Date, suspension: SuspensionGuard = .shared) {
+        self.database = GuardedDatabase(database, suspension: suspension)
         self.now = now
     }
 
     public static func open(at url: URL, now: @escaping @Sendable () -> Date = { Date() }) throws -> SQLiteWhimStore {
+        try open(at: url, now: now, suspension: .shared)
+    }
+
+    static func open(at url: URL, now: @escaping @Sendable () -> Date = { Date() }, suspension: SuspensionGuard) throws -> SQLiteWhimStore {
+        suspension.begin(); defer { suspension.end() }
         var configuration = Configuration()
         configuration.busyMode = .timeout(5)
         let queue = try DatabaseQueue(path: url.path, configuration: configuration)
         try WhimDatabaseMigrator.migrate(queue)
-        return SQLiteWhimStore(database: queue, now: now)
+        return SQLiteWhimStore(database: queue, now: now, suspension: suspension)
     }
 
     public func note(id: NoteID) async throws -> Note? {
