@@ -4,10 +4,11 @@ import CryptoKit
 
 /// Protocol durability lives beside canonical tables; it survives WhimStore.reset().
 struct ConnectivityJournal: Sendable {
-    private let database: DatabaseQueue
-    init(databaseURL: URL) throws {
+    private let database: GuardedDatabase
+    init(databaseURL: URL, suspension: SuspensionGuard = .shared) throws {
+        suspension.begin(); defer { suspension.end() }
         var config = Configuration(); config.busyMode = .timeout(5)
-        database = try DatabaseQueue(path: databaseURL.path, configuration: config)
+        database = GuardedDatabase(try DatabaseQueue(path: databaseURL.path, configuration: config), suspension: suspension)
         try database.write { db in
             try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_applied (id TEXT PRIMARY KEY NOT NULL)")
             try db.execute(sql: "CREATE TABLE IF NOT EXISTS peer_inbox (id TEXT PRIMARY KEY, envelope BLOB NOT NULL, is_reset INTEGER, note_id TEXT)")
@@ -170,6 +171,20 @@ struct ConnectivityJournal: Sendable {
     func submitted(_ id: UUID, value: Bool = true) throws {
         try database.write { db in
             try db.execute(sql: "UPDATE peer_outbox SET submitted = ? WHERE id = ?", arguments: [value, id.uuidString])
+        }
+    }
+
+    /// Settle one pass over the outbox in one transaction. Every commit costs the Watch
+    /// processor time, which watchOS limits in the background. A pass interrupted before this
+    /// only repeats messages the system or the companion already recognizes.
+    func settle(submitted: [UUID], acknowledged: [UUID]) throws {
+        guard !submitted.isEmpty || !acknowledged.isEmpty else { return }
+        try database.write { db in
+            for (ids, state) in [(submitted, 1), (acknowledged, 2)] {
+                for id in ids {
+                    try db.execute(sql: "UPDATE peer_outbox SET submitted = ? WHERE id = ?", arguments: [state, id.uuidString])
+                }
+            }
         }
     }
 

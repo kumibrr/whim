@@ -57,6 +57,26 @@ final class ConnectivityProtocolTests: XCTestCase {
             "Once the system releases a transfer, ordinary replay can enqueue it again")
     }
 
+    // Break: replaying a backlog decodes the system's whole queue again for every message,
+    // and watchOS ends the background launch for using too much processor time.
+    func testReplayedBatchReadsTheSystemQueueOnceAndStillSuppressesHeldMessages() throws {
+        let session = ConnectivitySessionProbe()
+        let adapter = WatchConnectivityAdapter(session: session)
+        let held = (0..<50).map { _ in ConnectivityEnvelope(payload: .deletion(NoteID())) }
+        for envelope in held { try adapter.transfer(envelope) }
+        let fresh = ConnectivityEnvelope(payload: .deletion(NoteID()))
+        session.userInfoReads = 0
+        try adapter.withTransferBatch {
+            for envelope in held + [fresh, fresh] { try adapter.transfer(envelope) }
+        }
+        XCTAssertEqual(session.userInfoReads, 1)
+        XCTAssertEqual(try session.durable.map(ConnectivityEnvelope.decode), held + [fresh])
+
+        session.outstandingUserInfo = []
+        try adapter.withTransferBatch { try adapter.transfer(held[0]) }
+        XCTAssertEqual(session.durable.count, held.count + 2, "The next batch looks at the queue again")
+    }
+
     func testReplayedAudioFileIsNotQueuedAgainWhileTheSystemStillHoldsIt() throws {
         let session = ConnectivitySessionProbe()
         let adapter = WatchConnectivityAdapter(session: session)
@@ -134,13 +154,18 @@ final class ConnectivityProtocolTests: XCTestCase {
 
 private final class ConnectivitySessionProbe: WatchConnectivitySession, @unchecked Sendable {
     var reachable = false
-    var outstandingUserInfo: [Data] = []
+    var userInfoReads = 0
+    private var queuedUserInfo: [Data] = []
+    var outstandingUserInfo: [Data] {
+        get { userInfoReads += 1; return queuedUserInfo }
+        set { queuedUserInfo = newValue }
+    }
     var outstandingFileMetadata: [Data] = []
     var fileMetadata: [Data] = []
     var durable: [Data] = []; var immediate: [Data] = []; var files: [URL] = []; var contexts: [Data] = []
     var isAvailable: Bool { true }; var isActivated: Bool { true }; var isReachable: Bool { reachable }
     func activate(receive: @escaping @Sendable (ConnectivitySessionEvent) -> Void) { receive(.statusChanged) }
-    func transferUserInfo(_ data: Data) throws { durable.append(data); outstandingUserInfo.append(data) }
+    func transferUserInfo(_ data: Data) throws { durable.append(data); queuedUserInfo.append(data) }
     func sendMessage(_ data: Data) { immediate.append(data) }
     func transferFile(_ url: URL, metadata: Data) throws {
         files.append(url); fileMetadata.append(metadata); outstandingFileMetadata.append(metadata)

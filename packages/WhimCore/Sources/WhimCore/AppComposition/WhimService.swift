@@ -195,6 +195,8 @@ public actor WhimService: WhimClient {
 
     /// Full maintenance is single-flight, but never holds the capture command queue.
     public func launch() async throws {
+        SuspensionGuard.shared.begin()
+        defer { SuspensionGuard.shared.end() }
         if maintenancePaused { await beginCommand(); endCommand() }
         if let launchTask { return try await launchTask.value }
         let beforePreparation = maintenanceGeneration
@@ -1200,7 +1202,9 @@ public enum WhimProductionComposition {
             let background = WatchBackgroundTaskCoordinator.shared
             background.beginProcessing()
             Task {
-                defer { background.endProcessing() }
+                // One activity for the whole event; its many short transactions share it.
+                SuspensionGuard.shared.begin()
+                defer { SuspensionGuard.shared.end(); background.endProcessing() }
                 try? await service?.receivePeer(event)
             }
         }

@@ -828,6 +828,26 @@ final class ConnectivityMergeTests: XCTestCase {
         XCTAssertEqual(transport.sent.map(\.payload), [.noteMetadata(metadata), .attempt(.started(attempt)), .receipt(receipt)])
     }
 
+    func testFlushHandsOverTheBacklogAsOneBatchAndKeepsWhatWasAcceptedBeforeAFailure() async throws {
+        let h = try SyncHarness(); defer { h.remove() }
+        let transport = SyncTransport()
+        let merge = try h.merge(transport: transport)
+        let journal = try ConnectivityJournal(databaseURL: h.root.appendingPathComponent("whim.sqlite"))
+        try journal.enqueue((0..<4).map { _ in .init(envelope: .init(payload: .deletion(NoteID()))) })
+        transport.active = true
+        transport.transfersBeforeFailure = 2
+        do { try await merge.flush(); XCTFail("The transport failure must reach the caller") } catch {}
+        XCTAssertEqual(transport.sent.count, 2)
+
+        transport.transfersBeforeFailure = nil
+        try await merge.flush()
+        XCTAssertEqual(transport.sent.count, 4, "Accepted messages are not sent again by an ordinary flush")
+        XCTAssertEqual(Set(transport.sent.map(\.messageID)).count, 4)
+        XCTAssertEqual(transport.batches, 2)
+        try await merge.flush()
+        XCTAssertEqual(transport.batches, 2, "An empty outbox does not read the system's queue")
+    }
+
     func testResetRequestAndGenerationRollBackTogetherWhenOutboxWriteFails() async throws {
         let h = try SyncHarness(); defer { h.remove() }
         let merge = try h.merge()
@@ -1545,7 +1565,16 @@ private final class SyncTransport: PeerTransport, @unchecked Sendable {
     var isAvailable: Bool { available }
     var isActivated: Bool { active }
     func activate(receive: @escaping @Sendable (PeerEvent) -> Void) {}
-    func transfer(_ envelope: ConnectivityEnvelope) throws { sent.append(envelope) }
+    var batches = 0
+    var transfersBeforeFailure: Int?
+    func withTransferBatch(_ body: () throws -> Void) rethrows { batches += 1; try body() }
+    func transfer(_ envelope: ConnectivityEnvelope) throws {
+        if let remaining = transfersBeforeFailure {
+            guard remaining > 0 else { throw ConnectivityError.inactiveSession }
+            transfersBeforeFailure = remaining - 1
+        }
+        sent.append(envelope)
+    }
     func transferFile(at url: URL, metadata: ConnectivityEnvelope) throws { files.append(url); fileEnvelopes.append(metadata) }
     func updateContext(_ envelope: ConnectivityEnvelope, credentials: StoredWebhookCredentials?) throws {
         guard available else { throw NSError(domain: "WCErrorDomain", code: 7006) }

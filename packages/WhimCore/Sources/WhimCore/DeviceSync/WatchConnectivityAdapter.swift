@@ -29,6 +29,7 @@ public enum ConnectivitySessionEvent: Sendable {
 
 public final class WatchConnectivityAdapter: PeerTransport, Sendable {
     private let session: any WatchConnectivitySession
+    private let outstanding = OutstandingPeerTransfers()
     public init(session: any WatchConnectivitySession) { self.session = session }
     public var isAvailable: Bool { session.isAvailable }
     public var isActivated: Bool { session.isActivated }
@@ -56,7 +57,7 @@ public final class WatchConnectivityAdapter: PeerTransport, Sendable {
     public func transfer(_ envelope: ConnectivityEnvelope) throws {
         guard session.isActivated else { throw ConnectivityError.inactiveSession }
         let data = try envelope.encoded()
-        if !OutstandingPeerTransfers.contain(data, in: session.outstandingUserInfo) {
+        if outstanding.claim(envelope.messageID, data, in: .userInfo, queued: { session.outstandingUserInfo }) {
             try session.transferUserInfo(data)
         }
         if session.isReachable { session.sendMessage(data) }
@@ -64,9 +65,14 @@ public final class WatchConnectivityAdapter: PeerTransport, Sendable {
     public func transferFile(at url: URL, metadata: ConnectivityEnvelope) throws {
         guard session.isActivated else { throw ConnectivityError.inactiveSession }
         let data = try metadata.encoded()
-        if !OutstandingPeerTransfers.contain(data, in: session.outstandingFileMetadata) {
+        if outstanding.claim(metadata.messageID, data, in: .file, queued: { session.outstandingFileMetadata }) {
             try session.transferFile(url, metadata: data)
         }
+    }
+    public func withTransferBatch(_ body: () throws -> Void) rethrows {
+        outstanding.beginBatch()
+        defer { outstanding.endBatch() }
+        try body()
     }
     public func updateContext(_ envelope: ConnectivityEnvelope, credentials: StoredWebhookCredentials?) throws {
         try session.updateApplicationContext(envelope.encoded(), credentials: credentials.map { try PropertyListEncoder().encode($0) })
@@ -76,10 +82,39 @@ public final class WatchConnectivityAdapter: PeerTransport, Sendable {
 /// WCSession keeps queued transfers until they are delivered, across launches. The journal
 /// is replayed on every activation and reachability change, so without this check each
 /// replay queued another copy of a message (and of its audio file) the system still held.
-private enum OutstandingPeerTransfers {
-    static func contain(_ message: Data, in queued: [Data]) -> Bool {
-        guard let id = try? ConnectivityEnvelope.decode(message).messageID else { return false }
-        return queued.contains { (try? ConnectivityEnvelope.decode($0).messageID) == id }
+///
+/// Replay runs in the background, where watchOS terminates a process after two seconds of
+/// processor time. Decoding the whole queue for every message grew with the square of the
+/// backlog, so read the queue once per batch and decode each queued envelope only once.
+private final class OutstandingPeerTransfers: @unchecked Sendable {
+    enum Queue: Hashable { case userInfo, file }
+
+    private let lock = NSLock()
+    private var identities: [Queue: [Data: UUID]] = [:]
+    private var batch: [Queue: Set<UUID>]?
+
+    func beginBatch() { lock.withLock { batch = [:] } }
+    func endBatch() { lock.withLock { batch = nil } }
+
+    /// Returns false while the system still holds this message.
+    func claim(_ id: UUID, _ data: Data, in queue: Queue, queued: () -> [Data]) -> Bool {
+        lock.withLock {
+            var held = batch?[queue] ?? refresh(queue, with: queued())
+            let isNew = held.insert(id).inserted
+            if isNew { identities[queue, default: [:]][data] = id }
+            if batch != nil { batch?[queue] = held }
+            return isNew
+        }
+    }
+
+    private func refresh(_ queue: Queue, with queued: [Data]) -> Set<UUID> {
+        let known = identities[queue] ?? [:]
+        var current: [Data: UUID] = [:]
+        for data in queued {
+            current[data] = known[data] ?? (try? ConnectivityEnvelope.decode(data).messageID)
+        }
+        identities[queue] = current
+        return Set(current.values)
     }
 }
 

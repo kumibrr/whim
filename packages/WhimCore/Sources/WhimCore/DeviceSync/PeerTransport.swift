@@ -13,6 +13,8 @@ public protocol PeerTransport: Sendable {
     func transfer(_ envelope: ConnectivityEnvelope) throws
     func transferFile(at url: URL, metadata: ConnectivityEnvelope) throws
     func updateContext(_ envelope: ConnectivityEnvelope, credentials: StoredWebhookCredentials?) throws
+    /// Consecutive transfers made in `body` may share one look at what the system still holds.
+    func withTransferBatch(_ body: () throws -> Void) rethrows
 }
 
 public enum PeerEvent: Sendable {
@@ -41,4 +43,5 @@ public extension PeerTransport {
     var connectionDetails: PeerConnectionDetails? { nil }
     var unavailabilityReason: PeerUnavailabilityReason? { nil }
     func completeReceivedFile(_ url: URL) throws {}
+    func withTransferBatch(_ body: () throws -> Void) rethrows { try body() }
 }
